@@ -1,0 +1,112 @@
+# Checks for the sanitized portable snapshot in ryg40/tenant-herdr-core.
+# Runs on GitHub-hosted runners with read-only permissions and no secrets: Linux on each run, macOS on a manual start.
+# The jobs come from ci.yml (upstream's, not in the snapshot) without its caches,
+# its Windows test runner and its upgrade job (that one needs a release tag).
+name: portable-checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.16.0
+  # File/line backtraces without full debug info.
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_PROFILE_TEST_DEBUG: "1"
+  CARGO_INCREMENTAL: "0"
+  # Each test binary aborts if it runs this long (a hang, not a slow test).
+  HC_TEST_WATCHDOG_S: "120"
+  # A loaded runner can't keep hc's fixed key timing: the tests skip that check.
+  HC_TEST_SLOW_RUNNER: "1"
+
+jobs:
+  # Formatting, and Windows clippy from Linux (zig stubbed: type-checking needs no libghostty-vt).
+  lint:
+    if: github.repository == 'ryg40/tenant-herdr-core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
+      - run: cargo fmt --all -- --check
+      - run: mkdir -p vendor/ghostty
+      - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+        env:
+          ZIG: ${{ github.workspace }}/scripts/zig-stub.sh
+
+  # Linux tests the static musl build, as upstream's CI does. macOS (3 cores):
+  # fewer tests at once, so each one's terminals keep their timing.
+  # The macOS row runs only on a manual start: in a private repository a macOS
+  # minute counts as ten Linux minutes.
+  test:
+    if: github.repository == 'ryg40/tenant-herdr-core'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os":"linux","runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl","threads":4},{"os":"macos","runner":"macos-15","target":"aarch64-apple-darwin","threads":2}]'
+          || '[{"os":"linux","runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl","threads":4}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+          targets: ${{ matrix.target }}
+      # Keep the action's own compiler archive cache, and disable the Zig build cache.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - run: cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
+      # cli_docs is the docs check (just docs-check): the generated command reference
+      # and the README/docs command and flag checks, with file:line failures.
+      - name: Tests (including human docs)
+        shell: bash
+        run: |
+          # Full-screen scrolling tests are disabled on macOS CI because runner timing is unreliable.
+          only=()
+          if [ "${{ matrix.os }}" = macos ]; then
+            for t in crates/herdr-core/tests/*.rs; do
+              name=$(basename "$t" .rs)
+              [ "$name" = stitch ] || only+=(--test "$name")
+            done
+            only+=(--lib --bins)
+          fi
+          cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }}
+
+  # A job of its own: an advisory in a dependency must not hide the result of the tests.
+  # Advisories (RustSec), licenses, bans and sources: deny.toml.
+  audit:
+    if: github.repository == 'ryg40/tenant-herdr-core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check

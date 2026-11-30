@@ -1,0 +1,10 @@
+/target
+/.local
+/AGENTS.local.md
+
+# Local fork layout (see docs/local-dev.md): host values stay out of git.
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.toml

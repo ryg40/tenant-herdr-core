@@ -1,0 +1,21 @@
+# The inputs of crates/herdr-core/THIRD-PARTY-NOTICES and the SHA-256 of each, written by just notices (scripts/notices).
+# A test fails when an input changes and this file does not: review the notices, then run just notices.
+Input-SHA256: 637d663bf3efe453396ac5f5a2cdaf83f725a4af19301df90c397df5a3d8f6b4 .cargo/config.toml
+Input-SHA256: f3d738a3799134a2247f4134152f394a01a1e31d2e5ca409393a3a9dad5cca16 Cargo.lock
+Input-SHA256: 9fce8553dd96dec32ed4b31f0c4f528aef06d98e439e7708e180c9fb4ef4bb4c Cargo.toml
+Input-SHA256: 52eb6b03d9f185949dce674f0bdd01403f93fb983b174c67a111f47ec0971201 crates/ghostty-vt/Cargo.toml
+Input-SHA256: 70d26cfc47d726de2f017a3c1d0b5d1108de76f0a0de782d325ab4ce43b2100c crates/ghostty-vt/build.rs
+Input-SHA256: 209e06e9f8f469e94de7179f7c2b3a6e200ef26fba1c0ab38bdf526316e59629 crates/herdr-core/Cargo.toml
+Input-SHA256: 869857c792e5899b307726688af2658e98f81fa0ea54cb05de16d0a615ad7e64 distribution/notices/README.md
+Input-SHA256: 386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1 distribution/notices/ghostty.txt
+Input-SHA256: d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2 distribution/notices/highway.txt
+Input-SHA256: f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af distribution/notices/musl.txt
+Input-SHA256: eb7f66e2fbe8d959a82e5c5bc534e890c087cbe5b0a6923d7e8ac85911eb8bd4 distribution/notices/rust.txt
+Input-SHA256: fc8dbc04e03ad4efc08a647ffe7f995b811a95bc04c0e85a56d5277c6593fa5f distribution/notices/simdutf.txt
+Input-SHA256: 1eda5a3b026870c737b22e8bcd4954338612c790db688242e003f41a4fa95175 distribution/notices/uucode-unicode.txt
+Input-SHA256: de219cece932aad5a817bf763393d8d149d378a15d2ad5320e3331eac07626dd distribution/notices/uucode-utf8.txt
+Input-SHA256: 312e901e142be2477b4ca859e9311f9e3f80d33372991759b7921c1893605f33 distribution/notices/uucode.txt
+Input-SHA256: bb811a4b485eac3caeb8bdc58bbafb355fbcb6116010a7ea9179e5c70b0bc878 distribution/notices/wuffs.txt
+Input-SHA256: 5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177 distribution/notices/zig.txt
+Input-SHA256: f23ba416d5e748deae031a79f856a929c7956e11af1eed4c79de3bc0fae7ed75 scripts/notices
+Input-SHA256: 4a734b5474d19f464a9a940799103ad0434e6ac6c3e8d03348345bdecbc4e183 vendor/ghostty
