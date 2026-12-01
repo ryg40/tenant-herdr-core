@@ -409,10 +409,12 @@ impl Core {
         }
     }
 
-    /// Named keys, after a person has paused typing. Refuses Enter while a `terminal.type` draft is held.
-    pub async fn keys(&self, id: u32, names: &[String]) -> Result<(Option<String>, u64), RpcError> {
-        let look = self.lock().gates.get(&id).is_some_and(Gate::has_staged);
+    /// Named keys, after a person has paused typing. Checks `only_if` under the lock as the first key goes out,
+    /// then refuses unknown keys (`invalid_params`) and Enter while a `terminal.type` draft is held (`draft_held`).
+    pub async fn keys(&self, id: u32, names: &[String], only_if: SendIf) -> Result<(Option<String>, u64), RpcError> {
+        let look = only_if.looks() || self.lock().gates.get(&id).is_some_and(Gate::has_staged);
         self.type_in(id, quiet(), false, true, look, &mut Held::default(), |st, t| {
+            only_if.check(t)?;
             let screen = st.screens.get(&id).expect("live terminal has a screen");
             let staged = st.gates.get(&id).is_some_and(|g| g.staged(t));
             let mut steps = Vec::new();

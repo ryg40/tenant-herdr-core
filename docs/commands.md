@@ -69,6 +69,10 @@ send --if idle|working|done, --if-app <app> and --if-record <id>=<title> type
 only if the status and child records say so as typing starts; with done or the
 other two, a shell detected in front refuses too (Unix). Else exit 10, nothing
 typed. Limits: hc send --help.
+keys --if-blocked <kind>, --if-app <app> and --if-record <id>=<title> press
+only if the status (blocked with that kind), app and child records match as
+the first key goes out; a shell detected in front refuses too (Unix). Else
+exit 10, no key pressed. Limits: hc keys --help.
 Settings: ~/.config/herdr-core/config.toml. notes = false: hc types nothing
 on its own (no notes to parent agents, no <hc> tags on messages).
 shell = ["nu"] overrides the shell for new terminals and keep recovery.
@@ -287,8 +291,27 @@ Arguments:
   <KEYS>...   Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...
 
 Options:
-      --json  JSON output even in a terminal
-  -h, --help  Print help
+      --if-blocked <KIND>     Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix)
+      --json                  JSON output even in a terminal
+      --if-app <APP>          Only press if the status names this app (OSC 7501 `app`)
+      --if-record <ID=TITLE>  Only press if each of these child records is there with exactly this title, id=title (repeatable)
+  -h, --help                  Print help
+
+--if-blocked, --if-app and --if-record are checked one time, under the lock
+as the first key goes out (after the quiet pause), else exit 10 and no key
+is pressed. With any of them, a shell detected in front or an unreadable
+foreground refuses too (Unix). Unlike hc send, hc keys does not refuse a
+blocked program on its own.
+
+Refusal order at press time: conditions (status_mismatch, exit 10), then an
+unknown key name (invalid_params, exit 6) or a batch containing Enter while
+a hc type draft is held (draft_held, exit 12). In every refusal, no key goes
+out. Two different titles for one --if-record id are a usage error (exit 2).
+An older core, here or on a machine, refuses a guarded call with
+needs_update (exit 1).
+
+Limits: the foreground limits in hc send --help apply. After the conditions
+pass, every key of the batch goes out with no new check between keys.
 ```
 
 ## hc kill

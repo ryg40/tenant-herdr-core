@@ -81,6 +81,24 @@ hold is still active; read the screen before a retry. A viewer that types
 is a person for the core. The limits in hc send --help apply to the
 conditions.";
 
+/// What `hc keys --help` says after its options: the order of its refusals and the limits of its checks.
+const KEYS_HELP: &str = "\
+--if-blocked, --if-app and --if-record are checked one time, under the lock
+as the first key goes out (after the quiet pause), else exit 10 and no key
+is pressed. With any of them, a shell detected in front or an unreadable
+foreground refuses too (Unix). Unlike hc send, hc keys does not refuse a
+blocked program on its own.
+
+Refusal order at press time: conditions (status_mismatch, exit 10), then an
+unknown key name (invalid_params, exit 6) or a batch containing Enter while
+a hc type draft is held (draft_held, exit 12). In every refusal, no key goes
+out. Two different titles for one --if-record id are a usage error (exit 2).
+An older core, here or on a machine, refuses a guarded call with
+needs_update (exit 1).
+
+Limits: the foreground limits in hc send --help apply. After the conditions
+pass, every key of the batch goes out with no new check between keys.";
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Start a program, or a template by name with its task: hc run reviewer "review src/x.rs".
@@ -112,6 +130,7 @@ enum Cmd {
     /// Wait for your children (--children any) or one terminal; a message to you also ends it.
     Wait(WaitParams),
     /// Press named keys (enter, esc, up, ctrl+c, alt+x, f5, a...).
+    #[command(after_help = KEYS_HELP)]
     Keys(KeysParams),
     /// Press the stop key and report what happened.
     Interrupt(InterruptParams),
@@ -311,6 +330,14 @@ fn guarded_send(paths: &Paths, params: Value) -> Result<Value, RpcError> {
     call_needing(paths, crate::send_if::FEATURE, "check these send conditions", "terminal.send", params)
 }
 
+/// JSON keeps one title per record: two of them would silently become the last one.
+fn check_if_record(records: &[crate::api::Label]) -> Result<(), RpcError> {
+    if let Some(crate::api::Label(id, _)) = records.iter().find(|a| records.iter().any(|b| a.0 == b.0 && a.1 != b.1)) {
+        return Err(RpcError::new("usage", format!("--if-record {id} has two titles"), "give each record one title"));
+    }
+    Ok(())
+}
+
 /// The given target, else a picker in a terminal, else an error naming the
 /// candidates: live terminals, or with `finished` (for rm) finished ones.
 fn target(paths: &Paths, given: Option<String>, json: bool, finished: bool) -> Result<String, RpcError> {
@@ -441,16 +468,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Send(mut p) => {
-            // JSON keeps one title per record: two of them would silently become the last one.
-            if let Some(crate::api::Label(id, _)) =
-                p.if_record.iter().find(|a| p.if_record.iter().any(|b| a.0 == b.0 && a.1 != b.1))
-            {
-                return Err(RpcError::new(
-                    "usage",
-                    format!("--if-record {id} has two titles"),
-                    "give each record one title",
-                ));
-            }
+            check_if_record(&p.if_record)?;
             p.caller = Some(caller());
             let params = to(&p);
             let r = if crate::send_if::guarded(&params) {
@@ -471,15 +489,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Type(mut p) => {
-            if let Some(crate::api::Label(id, _)) =
-                p.if_record.iter().find(|a| p.if_record.iter().any(|b| a.0 == b.0 && a.1 != b.1))
-            {
-                return Err(RpcError::new(
-                    "usage",
-                    format!("--if-record {id} has two titles"),
-                    "give each record one title",
-                ));
-            }
+            check_if_record(&p.if_record)?;
             p.caller = Some(caller());
             let r = call_needing(&paths, crate::input::TYPE_FEATURE, "type a held draft", "terminal.type", to(&p))?;
             let human = if r["released"].is_boolean() {
@@ -494,8 +504,20 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Keys(mut p) => {
+            check_if_record(&p.if_record)?;
             p.caller = Some(caller());
-            let r = call("terminal.keys", to(&p))?;
+            let params = to(&p);
+            let r = if crate::send_if::keys_guarded(&params) {
+                call_needing(
+                    &paths,
+                    crate::send_if::KEYS_FEATURE,
+                    "check these key conditions",
+                    "terminal.keys",
+                    params,
+                )?
+            } else {
+                call("terminal.keys", params)?
+            };
             Out { json: r, human: "keys sent".into() }
         }
         Cmd::Interrupt(mut p) => {

@@ -242,6 +242,70 @@ fn a_conditioned_send_refuses_a_shell_back_in_front_before_the_next_sample() {
 }
 
 #[test]
+fn keys_conditions_press_only_when_blocked_kind_app_and_record_match() {
+    let mut s = session();
+    s.env.push(("HC_STARTED_MS".into(), "0".into()));
+    let keys_mismatch = |args: &[&str]| {
+        let (code, err) = s.err(&[&["keys"], args].concat());
+        assert_eq!((code, err["error"]["kind"].as_str()), (10, Some("status_mismatch")), "{args:?}: {err}");
+    };
+    let t = bytes_after(
+        &s,
+        "r state=blocked:kind=question:app=pi; r state=idle:id=desktop-chat:app=pi:title=YWJj; \
+         (w nokind; r state=blocked:app=pi; w idle; r state=idle:app=pi; w clear; r state=clear) &",
+    );
+    wait_until("blocked question with record", || {
+        let info = get(&s, &t);
+        info["status"]["state"] == "blocked"
+            && info["status"]["kind"] == "question"
+            && info["records"]["desktop-chat"]["title"] == "abc"
+    });
+    // Each condition failing alone refuses with exit 10 and presses nothing.
+    for (kind, app, record) in [
+        ("permission", "pi", "desktop-chat=abc"),
+        ("question", "claude", "desktop-chat=abc"),
+        ("question", "pi", "desktop-chat=abd"),
+        ("question", "pi", "other=abc"),
+    ] {
+        keys_mismatch(&["--if-blocked", kind, "--if-app", app, "--if-record", record, &t, "x"]);
+    }
+    let pressed = s.json(&[
+        "keys",
+        "--if-blocked",
+        "question",
+        "--if-app",
+        "pi",
+        "--if-record",
+        "desktop-chat=abc",
+        &t,
+        "1",
+        "enter",
+    ]);
+    assert_eq!(pressed["status"], "blocked");
+    wait_until("only the matching keys", || received(&s, &t) == "31 0d");
+
+    // Blocked without kind and non-blocked states refuse --if-blocked; bare keys still reach a non-blocked program.
+    touch(&s, "nokind");
+    wait_until("blocked without kind", || {
+        let st = get(&s, &t)["status"].clone();
+        st["state"] == "blocked" && st["kind"].is_null()
+    });
+    keys_mismatch(&["--if-blocked", "question", &t, "x"]);
+
+    touch(&s, "idle");
+    wait_until("idle", || status(&s, &t) == "idle");
+    keys_mismatch(&["--if-blocked", "question", &t, "x"]);
+    s.json(&["keys", &t, "2"]);
+    wait_until("bare key on idle", || received(&s, &t) == "31 0d 32");
+
+    touch(&s, "clear");
+    wait_until("cleared", || status(&s, &t).is_null());
+    keys_mismatch(&["--if-blocked", "question", &t, "x"]);
+    s.json(&["keys", &t, "3"]);
+    wait_until("bare key after clear", || received(&s, &t) == "31 0d 32 33");
+}
+
+#[test]
 fn agents_wait_for_a_person_to_pause() {
     let s = session();
     let t = s.json(&["run", "--bg", "sh", "-c", BYTES])["address"].as_str().unwrap().to_string();

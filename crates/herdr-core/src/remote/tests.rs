@@ -121,6 +121,51 @@ async fn a_type_to_a_machine_whose_core_lacks_it_needs_an_update_and_sends_nothi
 }
 
 #[tokio::test]
+async fn guarded_keys_to_a_machine_whose_core_lacks_it_needs_an_update_and_sends_nothing() {
+    let root = std::path::PathBuf::from(format!("/var/tmp/hc-keys-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away", "host": "away", "version": "test", "session": null
+    }))
+    .unwrap();
+    let (frames, mut sent) = mpsc::unbounded_channel();
+    let older = Line::new(frames, &json!({"features": ["send_conditions", "type_draft"]}));
+    core.lock().lines.insert("away".into(), LineState::Connected(older.clone()));
+    for params in [
+        json!({"terminal": "t1", "keys": ["1"], "if_blocked": "question"}),
+        json!({"terminal": "t1", "keys": ["1"], "if_app": "pi"}),
+        json!({"terminal": "t1", "keys": ["1"], "if_record": {"chat": "abc"}}),
+    ] {
+        let res = tokio::time::timeout(Duration::from_secs(2), forward_once(&core, &machine, "terminal.keys", params))
+            .await
+            .expect("guarded keys must fail before waiting on the line");
+        assert_eq!(res.unwrap_err().kind, "needs_update");
+        assert!(sent.try_recv().is_err(), "nothing went to the machine");
+    }
+    // Unguarded keys still forward to an older core.
+    let c = core.clone();
+    let m = machine.clone();
+    let bare =
+        tokio::spawn(
+            async move { forward_once(&c, &m, "terminal.keys", json!({"terminal": "t1", "keys": ["1"]})).await },
+        );
+    let frame = tokio::time::timeout(Duration::from_secs(2), sent.recv()).await.unwrap().unwrap();
+    let req: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+    assert_eq!(req["method"], "terminal.keys");
+    older.take_reply(json!({"id": req["id"], "result": {"status": null, "turn": 0}}));
+    assert!(bare.await.unwrap().is_ok());
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn cancelling_a_forwarded_type_reports_an_uncertain_outcome() {
     let (frames, mut rx) = mpsc::unbounded_channel();
     let line = Line::new(frames, &json!({"features": [crate::input::TYPE_FEATURE]}));

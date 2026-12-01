@@ -175,6 +175,15 @@ has an uncertain outcome (`unavailable`, exit 5): a second type gives
 `draft_present` only while the hold is still active; read the screen before a
 retry.
 
+`hc keys --if-blocked question --if-app myagent --if-record 'session=<id>' t3 1`
+presses keys only while the program reports `blocked` with that exact kind
+(`status.kind`), that `app`, and those child records. The core checks all
+given conditions one time as the first key goes out (with the same Unix
+foreground check as `hc send`). A mismatch exits 10 (`status_mismatch`) and
+presses nothing; an older core answers `needs_update` (exit 1). Without
+condition flags, `hc keys` behaves as before. `hc keys --help` names the
+refusal order and limits.
+
 An older core ignores the saved held-draft state across a planned restart,
 so it does not keep the hold across a downgrade. Do not rely on a held draft
 across a downgrade to an older core.

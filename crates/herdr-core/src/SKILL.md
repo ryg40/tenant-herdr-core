@@ -176,6 +176,20 @@ uncertain outcome (`unavailable`, exit 5): a second type gives `draft_present`
 only while the hold is still active; read the screen before a retry. An older
 core, here or on a machine, answers `needs_update`.
 
+To press keys only while a specific dialog is still up, give conditions:
+`hc keys --if-blocked <kind> --if-app <app> --if-record '<id>=<title>' <t> <keys...>`.
+`--if-blocked` requires `status.state == "blocked"` and that exact OSC 7501
+`kind` (for example `question`); `--if-app` and `--if-record` (repeatable,
+one title per id) match the root status `app` and child record `title` as on
+`hc send`. The core checks all given conditions one time, under the lock as
+the first key goes out (after the quiet pause), with the same Unix foreground
+check and limits as `hc send`; a mismatch exits 10 (`status_mismatch`) and
+presses nothing, and a guarded call to an older core (here or on a machine)
+gives `needs_update` (exit 1). Refusal order at press time: conditions
+(`status_mismatch`), then unknown key names (`invalid_params`) or Enter
+against a held `hc type` draft (`draft_held`). Without flags, `hc keys`
+behaves as before.
+
 The result of `hc send` has `held_ms`, the milliseconds from the moment the core
 took the send to the moment it began to type, and `hold_reason`, the wait that
 took the largest part: `settle` (a starting agent's screen was not still yet),

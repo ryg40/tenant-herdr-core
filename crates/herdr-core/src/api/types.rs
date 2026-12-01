@@ -594,6 +594,19 @@ pub struct KeysParams {
     pub terminal: String,
     #[arg(skip)]
     pub caller: Option<String>,
+    /// Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix).
+    #[arg(long = "if-blocked", value_name = "KIND")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_blocked: Option<String>,
+    /// Only press if the status names this app (OSC 7501 `app`).
+    #[arg(long = "if-app", value_name = "APP")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_app: Option<String>,
+    /// Only press if each of these child records is there with exactly this title, id=title (repeatable).
+    #[arg(long = "if-record", value_name = "ID=TITLE")]
+    #[serde(default, with = "label_map", skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "BTreeMap<String, String>")]
+    pub if_record: Vec<Label>,
     /// Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...
     #[arg(required = true)]
     pub keys: Vec<String>,

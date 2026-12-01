@@ -59,6 +59,10 @@ send --if idle|working|done, --if-app <app> and --if-record <id>=<title> type
 only if the status and child records say so as typing starts; with done or the
 other two, a shell detected in front refuses too (Unix). Else exit 10, nothing
 typed. Limits: hc send --help.
+keys --if-blocked <kind>, --if-app <app> and --if-record <id>=<title> press
+only if the status (blocked with that kind), app and child records match as
+the first key goes out; a shell detected in front refuses too (Unix). Else
+exit 10, no key pressed. Limits: hc keys --help.
 Settings: ~/.config/herdr-core/config.toml. notes = false: hc types nothing
 on its own (no notes to parent agents, no <hc> tags on messages).
 shell = ["nu"] overrides the shell for new terminals and keep recovery.

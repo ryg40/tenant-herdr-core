@@ -3159,7 +3159,7 @@
       }
     },
     {
-      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. Refuses a batch containing Enter with `draft_held` while a `terminal.type` draft is held; other keys pass without ending the hold.",
+      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). A machine whose core can't check these conditions gives `needs_update`.",
       "errors": [
         {
           "code": -32000,
@@ -3192,9 +3192,23 @@
         {
           "code": -32000,
           "data": {
+            "kind": "status_mismatch"
+          },
+          "message": "status_mismatch"
+        },
+        {
+          "code": -32000,
+          "data": {
             "kind": "draft_held"
           },
           "message": "draft_held"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
         },
         {
           "code": -32602,
@@ -3215,6 +3229,42 @@
               "string",
               "null"
             ]
+          }
+        },
+        {
+          "description": "Only press if the status names this app (OSC 7501 `app`).",
+          "name": "if_app",
+          "required": false,
+          "schema": {
+            "description": "Only press if the status names this app (OSC 7501 `app`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix).",
+          "name": "if_blocked",
+          "required": false,
+          "schema": {
+            "description": "Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only press if each of these child records is there with exactly this title, id=title (repeatable).",
+          "name": "if_record",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Only press if each of these child records is there with exactly this title, id=title (repeatable).",
+            "type": "object"
           }
         },
         {

@@ -25,6 +25,7 @@ pub const FEATURES: &[&str] = &[
     "restart_environment",
     "put_chunks",
     crate::send_if::FEATURE,
+    crate::send_if::KEYS_FEATURE,
     crate::input::TYPE_FEATURE,
 ];
 pub const FINISHED_LINES: usize = 1000;
@@ -120,8 +121,8 @@ methods! { Ctx<'_>;
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
         errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable"];
     "terminal.keys" => terminal_keys, KeysParams => KeysResult,
-        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. Refuses a batch containing Enter with `draft_held` while a `terminal.type` draft is held; other keys pass without ending the hold.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "draft_held", "invalid_params"];
+        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). A machine whose core can't check these conditions gives `needs_update`.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "status_mismatch", "draft_held", "needs_update", "invalid_params"];
     "terminal.interrupt" => terminal_interrupt, InterruptParams => InterruptResult,
         "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates. Refuses with `draft_held` while a `terminal.type` draft is held if the terminal's stop key is Enter.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "draft_held", "invalid_params"];
@@ -491,7 +492,12 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
     let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
-    let only_if = crate::send_if::SendIf { state: p.only_if.map(|w| word(&w)), app: p.if_app, records: p.if_record };
+    let only_if = crate::send_if::SendIf {
+        state: p.only_if.map(|w| word(&w)),
+        blocked_kind: None,
+        app: p.if_app,
+        records: p.if_record,
+    };
     let sent = core.send(id, &text, p.force, only_if, p.no_draft_wait).await?;
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();
@@ -573,8 +579,12 @@ async fn terminal_type(core: Ctx<'_>, p: TypeParams) -> Result<TypeResult, RpcEr
             RpcError::invalid_params("no text to type")
                 .with_hint("hc type types one line of plain text with no Enter; press keys with hc keys")
         })?;
-        let only_if =
-            crate::send_if::SendIf { state: p.only_if.map(|w| word(&w)), app: p.if_app, records: p.if_record };
+        let only_if = crate::send_if::SendIf {
+            state: p.only_if.map(|w| word(&w)),
+            blocked_kind: None,
+            app: p.if_app,
+            records: p.if_record,
+        };
         core.type_text(id, text, p.force, only_if).await?
     };
     core.saw(p.caller.as_deref(), id);
@@ -586,7 +596,9 @@ async fn terminal_type(core: Ctx<'_>, p: TypeParams) -> Result<TypeResult, RpcEr
 
 async fn terminal_keys(core: Ctx<'_>, p: KeysParams) -> Result<KeysResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
-    let (status, turn) = core.keys(id, &p.keys).await?;
+    let only_if =
+        crate::send_if::SendIf { state: None, blocked_kind: p.if_blocked, app: p.if_app, records: p.if_record };
+    let (status, turn) = core.keys(id, &p.keys, only_if).await?;
     core.saw(p.caller.as_deref(), id);
     core.flush_observed().await?;
     Ok(KeysResult { status, turn })
