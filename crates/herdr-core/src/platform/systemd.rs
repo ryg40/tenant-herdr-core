@@ -416,10 +416,14 @@ fn login_user() -> Option<String> {
     let error = unsafe {
         libc::getpwuid_r(libc::getuid(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result)
     };
-    if error != 0 || result.is_null() {
+    if error != 0 {
         return None;
     }
-    Some(unsafe { std::ffi::CStr::from_ptr((*result).pw_name) }.to_string_lossy().into_owned())
+    let passwd = unsafe { result.as_ref() }?;
+    if passwd.pw_name.is_null() {
+        return None;
+    }
+    Some(unsafe { std::ffi::CStr::from_ptr(passwd.pw_name) }.to_string_lossy().into_owned())
 }
 
 /// Linger keeps the user manager alive independently of logind's stop delay.

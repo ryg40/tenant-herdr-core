@@ -23,10 +23,13 @@ pub(super) fn refresh(env: &mut BTreeMap<String, String>) -> io::Result<()> {
         if CreateEnvironmentBlock(&mut block, token.as_raw_handle() as HANDLE, 0) == 0 {
             return Err(io::Error::last_os_error());
         }
+        let Some(block) = std::ptr::NonNull::new(block) else {
+            return Err(io::Error::other("CreateEnvironmentBlock returned null"));
+        };
         let mut at = block.cast::<u16>();
-        while *at != 0 {
-            let len = (0..).take_while(|&i| *at.add(i) != 0).count();
-            let entry = String::from_utf16_lossy(std::slice::from_raw_parts(at, len));
+        while at.read() != 0 {
+            let len = (0..).take_while(|&i| at.add(i).read() != 0).count();
+            let entry = String::from_utf16_lossy(std::slice::from_raw_parts(at.as_ptr(), len));
             if let Some((key, value)) = entry.split_once('=')
                 && !key.is_empty()
             {
@@ -35,7 +38,7 @@ pub(super) fn refresh(env: &mut BTreeMap<String, String>) -> io::Result<()> {
             }
             at = at.add(len + 1);
         }
-        DestroyEnvironmentBlock(block);
+        DestroyEnvironmentBlock(block.as_ptr());
         if let Some((_, path)) = env.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
             && path.contains('%')
         {

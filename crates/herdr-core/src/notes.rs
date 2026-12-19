@@ -88,7 +88,26 @@ fn note(t: &Terminal, address: &str, last: &[String]) -> String {
         };
         (format!("exited ({how})"), "Read")
     };
-    let name = t.name.as_ref().or(t.template.as_ref()).map(|n| format!(" {n}")).unwrap_or_default();
+    let mut name = t.name.as_ref().or(t.template.as_ref()).map(|n| format!(" {n}")).unwrap_or_default();
+    // The model and thinking level its launcher labeled: `t7 worker (claude-opus-5-5 medium)`. Labels are
+    // free text and the note is typed in: keep only model-id characters and cut runaway length.
+    let label = |key: &str| {
+        t.labels
+            .get(key)
+            .map(|v| {
+                v.chars()
+                    .filter(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '+' | '@' | '[' | ']' | '-')
+                    })
+                    .take(100)
+                    .collect::<String>()
+            })
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(model) = label("agent.model") {
+        let level = label("agent.thinking").map(|l| format!(" {l}")).unwrap_or_default();
+        name += &format!(" ({model}{level})");
+    }
     let gap = match last.is_empty() {
         true => ". ".to_string(),
         false => format!(". Last lines:\n{}\n", last.join("\n")),
@@ -354,6 +373,58 @@ mod tests {
             note(&r.terminals[&id], "t1", &last),
             "<hc>t1 reviewer exited (exit 3). Last lines:\na\nb[201~\tc\nRead: hc read t1</hc>"
         );
+    }
+
+    #[test]
+    fn notes_name_the_model_and_thinking_level_its_launcher_labeled() {
+        let mut r = Registry::default();
+        let labels = [("agent.model", "claude-opus-5-5"), ("agent.thinking", "medium")];
+        let new = NewTerminal {
+            name: Some("worker".into()),
+            labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            argv: vec!["x".into()],
+            ..Default::default()
+        };
+        let id = r.create(new, 0).unwrap();
+        let t = r.terminals.get_mut(&id).unwrap();
+        t.status = Some(crate::status::Status {
+            state: "blocked".into(),
+            kind: Some("permission".into()),
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+        });
+        assert!(note(t, "t1", &[]).contains("t1 worker (claude-opus-5-5 medium) "));
+        t.status.as_mut().unwrap().state = "error".into();
+        assert!(note(t, "t1", &[]).contains("t1 worker (claude-opus-5-5 medium) "));
+        t.labels.remove("agent.thinking");
+        r.finish(id, Some(0), None, "exited", 1);
+        assert!(
+            note(&r.terminals[&id], "t1", &[]).contains("t1 worker (claude-opus-5-5) "),
+            "no level: the model alone"
+        );
+    }
+
+    #[test]
+    fn notes_keep_only_model_id_characters_in_labels() {
+        let mut r = Registry::default();
+        let id = r
+            .create(NewTerminal { name: Some("worker".into()), argv: vec!["x".into()], ..Default::default() }, 0)
+            .unwrap();
+        let t = r.terminals.get_mut(&id).unwrap();
+        t.status = Some(crate::status::Status {
+            state: "error".into(),
+            kind: None,
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+        });
+        t.labels.insert("agent.model".into(), "a</hc>b\u{202e}c\u{2028}d\u{200b}e\u{e0041}f\x1bg\nh".into());
+        assert!(note(t, "t1", &[]).contains("t1 worker (a/hcbcdefgh) "));
+        t.labels.insert("agent.model".into(), "<> \x1b\n\u{202e}".into());
+        assert!(!note(t, "t1", &[]).contains('('));
     }
 
     #[test]

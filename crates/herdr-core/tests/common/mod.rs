@@ -240,20 +240,44 @@ pub fn fake_ssh(local: &Session, hosts: &[(&str, &Session)]) -> (String, String)
     for (host, s) in hosts {
         let r = s.root.display();
         // `<root>/fakebin` first: a test can give a machine its own `uname`.
-        let bin_dir = format!("{r}/fakebin:{}", s.bin.parent().unwrap().display());
+        let mut path = format!("{r}/fakebin:{}", s.bin.parent().unwrap().display());
+        if s.bin.is_file() {
+            path.push_str(":/usr/bin:/bin");
+        } else {
+            // A bare host needs the install tools, but must not find this computer's herdr-core or hc.
+            let tools = s.root.join("install-tools");
+            std::fs::create_dir(&tools).unwrap();
+            for tool in "sh uname id mkdir mktemp rm head wc tar readlink chmod mv ln".split_whitespace() {
+                let dir = if PathBuf::from("/bin").join(tool).is_file() { "/bin" } else { "/usr/bin" };
+                std::os::unix::fs::symlink(format!("{dir}/{tool}"), tools.join(tool)).unwrap();
+            }
+            path.push_str(&format!(":{}", tools.display()));
+        }
         cases.push_str(&format!(
-            "  *{host}*) exec env -i HOME={r} PATH={bin_dir}:/usr/bin:/bin HC_SESSION=test HC_SETTLE_MS=0 \
+            "  *{host}*) exec env -i HOME={r} PATH={path} HC_SESSION=test HC_SETTLE_MS=0 \
              XDG_RUNTIME_DIR={r}/run XDG_STATE_HOME={r}/state XDG_CONFIG_HOME={r}/config sh -c \"$*\" ;;\n"
         ));
+    }
+    // Run the real lookup on `nohc`, with only sh on PATH and no fallback binary in HOME.
+    let nohc = local.root.join("nohc");
+    for dir in ["bin", "run", "state", "config"] {
+        std::fs::create_dir_all(nohc.join(dir)).unwrap();
+    }
+    let sh = nohc.join("bin/sh");
+    if !sh.exists() {
+        std::os::unix::fs::symlink("/bin/sh", sh).unwrap();
     }
     let script = format!(
         "#!/bin/sh\ntarget=$1; shift\nok={root}/otp-ok\nsleep ${{HC_TEST_SSH_DELAY:-0}}\n\
          [ -e {root}/down ] && {{ echo \"ssh: connect to host $target port 22: Connection refused\" >&2; exit 255; }}\ncase \"$target\" in otp-*)\n  \
          if [ \"$*\" = exit ]; then printf 'Verification code: '; read c; [ \"$c\" = 123456 ] || exit 255; touch $ok; exit 0; fi\n  \
          [ -e $ok ] || {{ echo \"$target: Permission denied (keyboard-interactive).\" >&2; exit 255; }} ;;\nesac\n\
-         case \"$target\" in noisy-*) echo 'Welcome to rohan!' ;; esac\ncase \"$target\" in\n{cases}  *nohc*) exec env -i HOME=/nonexistent PATH=/usr/bin:/bin sh -c \"$*\" ;;\n  \
+         case \"$target\" in noisy-*) echo 'Welcome to rohan!' ;; esac\ncase \"$target\" in\n  \
+         *nohc*) exec env -i HOME={nohc}/home PATH={nohc}/bin HC_SESSION=test HC_SETTLE_MS=0 \
+         XDG_RUNTIME_DIR={nohc}/run XDG_STATE_HOME={nohc}/state XDG_CONFIG_HOME={nohc}/config sh -c \"$*\" ;;\n{cases}  \
          *) echo \"ssh: Could not resolve hostname $target: Name or service not known\" >&2; exit 255 ;;\nesac\n",
-        root = local.root.display()
+        root = local.root.display(),
+        nohc = nohc.display()
     );
     let path = local.root.join("fake-ssh");
     std::fs::write(&path, script).unwrap();
