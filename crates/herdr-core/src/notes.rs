@@ -89,7 +89,7 @@ fn note(t: &Terminal, address: &str, last: &[String]) -> String {
         (format!("exited ({how})"), "Read")
     };
     let mut name = t.name.as_ref().or(t.template.as_ref()).map(|n| format!(" {n}")).unwrap_or_default();
-    // The model and thinking level its launcher labeled: `t7 worker (claude-opus-5-5 medium)`. Labels are
+    // The model and thinking level its launcher labeled: `t7 worker (claude-opus-5-6 medium)`. Labels are
     // free text and the note is typed in: keep only model-id characters and cut runaway length.
     let label = |key: &str| {
         t.labels
@@ -378,7 +378,7 @@ mod tests {
     #[test]
     fn notes_name_the_model_and_thinking_level_its_launcher_labeled() {
         let mut r = Registry::default();
-        let labels = [("agent.model", "claude-opus-5-5"), ("agent.thinking", "medium")];
+        let labels = [("agent.model", "claude-opus-5-6"), ("agent.thinking", "medium")];
         let new = NewTerminal {
             name: Some("worker".into()),
             labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
@@ -395,13 +395,13 @@ mod tests {
             title: String::new(),
             msg: String::new(),
         });
-        assert!(note(t, "t1", &[]).contains("t1 worker (claude-opus-5-5 medium) "));
+        assert!(note(t, "t1", &[]).contains("t1 worker (claude-opus-5-6 medium) "));
         t.status.as_mut().unwrap().state = "error".into();
-        assert!(note(t, "t1", &[]).contains("t1 worker (claude-opus-5-5 medium) "));
+        assert!(note(t, "t1", &[]).contains("t1 worker (claude-opus-5-6 medium) "));
         t.labels.remove("agent.thinking");
         r.finish(id, Some(0), None, "exited", 1);
         assert!(
-            note(&r.terminals[&id], "t1", &[]).contains("t1 worker (claude-opus-5-5) "),
+            note(&r.terminals[&id], "t1", &[]).contains("t1 worker (claude-opus-5-6) "),
             "no level: the model alone"
         );
     }

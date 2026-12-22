@@ -23,6 +23,8 @@ Build hc from this source. You need:
 - Zig 0.16.0, which builds libghostty-vt from the Ghostty submodule in `vendor/ghostty`;
 - [just](https://just.systems/) and a C linker for your OS; on Windows, the MSVC toolchain and Git for Windows' `sh`.
 
+Without administrator rights, install Rust, Zig and just as [Build tools for one user](#build-tools-for-one-user) says.
+
 ```sh
 git clone https://github.com/ryg40/tenant-herdr-core.git
 cd tenant-herdr-core
@@ -35,6 +37,7 @@ just install
 
 `just install` builds a release binary, installs it (`HC_INSTALL_DIR` overrides the folder) and restarts the core:
 into `~/.local/bin` on Linux and macOS, into `%LOCALAPPDATA%\Programs\herdr-core` on Windows.
+On macOS, the default PATH has no `~/.local/bin`: [add it](#put-hc-on-path-on-macos) one time after the install.
 To build without an install, run `cargo build --locked -p herdr-core`; [CONTRIBUTING.md](CONTRIBUTING.md#setup) has the tools for the checks.
 `distribution/install.sh` and `distribution/install.ps1` download only when `HERDR_RELEASES_URL` names a release service;
 without it they stop before any download.
@@ -60,6 +63,114 @@ The new launcher still chooses the session's location and, on macOS, whether it
 starts from SSH or launchd.
 
 See [security](docs/security.md) for the trust and signing details.
+
+### Limit the build
+
+`CARGO_BUILD_JOBS=2 just install` (or `cargo build -j 2`) limits Cargo and the number of Zig build steps that run at once.
+The compiler that Zig 0.16 starts for each step still uses a thread for each core: `zig build` has no option that reaches it.
+On Linux, `taskset` holds the whole build, Zig included, to the cores that you name.
+`taskset -pc $$` prints the cores that your shell can use; name only cores from that list.
+Build first, then install the finished build. The `&&` stops before the install when `taskset` or the build fails:
+
+```sh
+taskset -c 0,1 cargo build --release && just install
+```
+
+Do not put `taskset` before `just install`: the core that it restarts, and each terminal of that core, can keep the limit.
+macOS has no such command, so there the Zig part of the build can use every core until it ends.
+
+### Put hc on PATH on macOS
+
+zsh reads `~/.zshenv` in every shell, also for `zsh -c` and `ssh <host> <command>`.
+A login shell then runs `/etc/zprofile`, which puts the system folders first again, so `~/.zprofile` reads `~/.zshenv` one more time:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >>~/.zshenv
+echo '. "$HOME/.zshenv"' >>~/.zprofile
+```
+
+Each of these commands must print the version of hc; the last one needs Remote Login on this Mac:
+
+```sh
+env -i HOME="$HOME" zsh -c 'hc --version'
+env -i HOME="$HOME" zsh -lc 'hc --version'
+ssh localhost 'hc --version'
+```
+
+### Build tools for one user
+
+These steps put Rust, Zig and just into your home folder on Linux or macOS, and check the SHA-256 of each download.
+You need `git`, `curl`, `tar` with xz support and a C compiler first.
+On macOS the Command Line Tools provide them: `xcode-select -p` prints their folder.
+If they are missing, an administrator installs them one time with `xcode-select --install`.
+
+```sh
+(
+set -eu
+case "$(uname -s)-$(uname -m)" in
+Darwin-arm64)
+  rust=aarch64-apple-darwin just=aarch64-apple-darwin zig=aarch64-macos
+  zig_sum=b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489 ;;
+Darwin-x86_64)
+  rust=x86_64-apple-darwin just=x86_64-apple-darwin zig=x86_64-macos
+  zig_sum=0387557ed1877bc6a2e1802c8391953baddba76081876301c522f52977b52ba7 ;;
+Linux-aarch64)
+  rust=aarch64-unknown-linux-gnu just=aarch64-unknown-linux-musl zig=aarch64-linux
+  zig_sum=ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17 ;;
+Linux-x86_64)
+  rust=x86_64-unknown-linux-gnu just=x86_64-unknown-linux-musl zig=x86_64-linux
+  zig_sum=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 ;;
+*) echo "no steps for this system" >&2; exit 1 ;;
+esac
+check() {
+  if [ "$(grep -c '' "$2")" != 1 ] || ! grep -Eqx "[0-9a-f]{64} [ *](\./)?$1" "$2"; then
+    echo "$2 is not one full sum line for $1" >&2; return 1
+  fi
+  if command -v sha256sum >/dev/null; then out=$(LC_ALL=C sha256sum -c "$2")
+  else out=$(LC_ALL=C shasum -a 256 -c "$2"); fi
+  echo "$out"
+  [ "$out" = "$1: OK" ] || [ "$out" = "./$1: OK" ]
+}
+mkdir -p "$HOME/.local/bin" "$HOME/.local/opt"
+work=$(mktemp -d "$HOME/.local/opt/build.XXXXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT TERM HUP
+cd "$work" || exit 1
+export TMPDIR="$work"
+
+curl -fsSLO "https://static.rust-lang.org/rustup/dist/$rust/rustup-init"
+curl -fsSLO "https://static.rust-lang.org/rustup/dist/$rust/rustup-init.sha256"
+check rustup-init rustup-init.sha256 || exit 1
+chmod +x rustup-init
+./rustup-init -y --default-toolchain 1.95.0 --profile minimal
+
+curl -fsSLO "https://ziglang.org/download/0.16.0/zig-$zig-0.16.0.tar.xz"
+echo "$zig_sum  zig-$zig-0.16.0.tar.xz" >zig.sha256
+check "zig-$zig-0.16.0.tar.xz" zig.sha256 || exit 1
+tar -xf "zig-$zig-0.16.0.tar.xz" -C "$HOME/.local/opt"
+ln -sfn "$HOME/.local/opt/zig-$zig-0.16.0/zig" "$HOME/.local/bin/zig"
+
+curl -fsSLO "https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-$just.tar.gz"
+curl -fsSLO "https://github.com/casey/just/releases/download/1.60.0/SHA256SUMS"
+grep "  just-1.60.0-$just.tar.gz\$" SHA256SUMS >just.sha256 || true
+check "just-1.60.0-$just.tar.gz" just.sha256 || exit 1
+tar -xzf "just-1.60.0-$just.tar.gz" -C "$HOME/.local/bin" just
+echo "all three tools are installed"
+)
+```
+
+Each check prints the file name and `OK`; a wrong sum, an incomplete sum file or a failed download stops the steps before that file is used.
+The downloads go to a new folder in `~/.local/opt`, which the steps remove at the end.
+Go on only when the last line is `all three tools are installed`.
+Then put the tools on the PATH of this shell:
+
+```sh
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+```
+
+The Zig sums are the `shasum` values of 0.16.0 in the [index.json of ziglang.org](https://ziglang.org/download/index.json).
+`rustup-init` makes 1.95.0 your default Rust and adds `~/.cargo/bin` to the PATH in your shell files.
+Then run the four commands of [Install](#install) in the same shell.
 
 ## Run it and come back
 

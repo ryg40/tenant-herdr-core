@@ -217,7 +217,7 @@ Report with `hc send t3 "<result or blocker>"` when done or stuck, not just to
 acknowledge. hc itself notifies you when a child cannot report (blocked,
 error, exited); inspect its screen. A child with the label `agent.model`
 (and `agent.thinking`) gets them after its name in that note:
-`<hc>t7 fix (claude-opus-5-5 medium) is blocked (permission). See: hc read t7</hc>`.
+`<hc>t7 fix (claude-opus-5-6 medium) is blocked (permission). See: hc read t7</hc>`.
 Launchers set them with `hc run --label agent.model=<id> --label agent.thinking=<level>`.
 The core keeps only ASCII letters, ASCII digits and `. _ / : + @ [ ] -` in each
 label value, and cuts each at 100 characters.

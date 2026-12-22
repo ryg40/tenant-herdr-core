@@ -35,6 +35,13 @@ fn main() {
     if let Some(path) = clean_path {
         build.env("PATH", path);
     }
+    // Cargo's job limit (`cargo build -j N`). Zig 0.16 counts the threads beside
+    // its main one, so at most N build steps at once is -j(N-1). It refuses
+    // -j0, so N = 1 can still run two. The compilers it starts get no limit from it:
+    // see "Limit the build" in README.md.
+    if let Some(jobs) = std::env::var("NUM_JOBS").ok().and_then(|n| n.parse::<usize>().ok()) {
+        build.arg(format!("-j{}", jobs.saturating_sub(1).max(1)));
+    }
     // Only the static library is linked. Ghostty builds the xcframework whenever
     // it finds xcodebuild, and with only the Command Line Tools installed
     // /usr/bin/xcodebuild exists but fails.
