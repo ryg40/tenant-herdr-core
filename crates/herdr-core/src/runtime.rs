@@ -65,6 +65,8 @@ pub struct State {
     pub last_send: HashMap<(String, u32), u64>,
     /// Waits in progress by (caller, terminal): a parent waiting needs no note.
     pub waiting: HashMap<(String, u32), usize>,
+    /// Waited runs holding their `--rm` terminal through output collection.
+    pub waited_removals: HashSet<u32>,
     /// A message was typed into this agent while it worked (so it sits in its
     /// queue) and no wait of its has returned since: who sent it.
     pub messages: HashMap<u32, Option<String>>,
@@ -373,6 +375,11 @@ impl Core {
         self.sweep_in_background(leftovers.filter_map(|t| t.scope.clone()).collect());
         crate::exec::sweep_leftovers(&self.paths.state);
         crate::put::sweep(&self.paths.state);
+        // Waits don't survive a core restart, so nothing can still hold these results.
+        let removed: Vec<_> = st.reg.terminals.values().filter(|t| t.rm && !t.is_live()).map(|t| t.id()).collect();
+        for id in removed {
+            self.remove(&mut st, id);
+        }
         self.prune(&mut st);
         self.save(&st);
         Ok(())
@@ -834,9 +841,12 @@ impl Core {
         {
             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
         }
-        // `--rm`: gone now, unless its parent is waiting for the exit code.
+        // `--rm`: gone now, unless a run or its parent is waiting for the result.
         let rm = st.reg.terminals.get(&id).is_some_and(|t| {
-            !t.is_live() && t.rm && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
+            !t.is_live()
+                && t.rm
+                && !st.waited_removals.contains(&id)
+                && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
         });
         if rm {
             self.remove(st, id);
@@ -848,7 +858,9 @@ impl Core {
     /// at startup and on every list, so a quiet core keeps nothing too long.
     pub fn prune(&self, st: &mut State) {
         for gone in st.reg.expired(now_ms()) {
-            self.remove(st, gone);
+            if !st.waited_removals.contains(&gone) {
+                self.remove(st, gone);
+            }
         }
     }
 
