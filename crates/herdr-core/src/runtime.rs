@@ -58,6 +58,7 @@ pub struct State {
     pub gates: HashMap<u32, crate::input::Gate>,
     pub queues: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     pub sends: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
+    pub types: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     pub foreground: HashMap<u32, Vec<oneshot::Sender<i32>>>,
     /// Waits matching output: they get every byte viewers get.
     pub output_watch: HashMap<u32, Vec<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
@@ -98,8 +99,6 @@ pub struct State {
     pub afar_notes: HashMap<u32, Vec<String>>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
-    /// What a machine must hear once its line is back (a parent here finished).
-    pub machine_outbox: HashMap<String, Vec<serde_json::Value>>,
     /// When each holder was last reconnected to after our reading of it failed.
     pub relinked: HashMap<String, Instant>,
     /// Failed relinks still own programs; explicit stop must tell them to exit.
@@ -147,10 +146,9 @@ impl Link {
         self.writer.send(frame.to_vec()).is_ok()
     }
 
-    pub fn input(&self, id: u32, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.send(&proto::frame(proto::INPUT, id, bytes));
-        }
+    /// Queues input for a program; false if the writer already stopped.
+    pub fn input(&self, id: u32, bytes: &[u8]) -> bool {
+        bytes.is_empty() || self.try_send(&proto::frame(proto::INPUT, id, bytes))
     }
 }
 
@@ -245,8 +243,7 @@ impl Core {
 
     pub fn save(&self, st: &State) {
         self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
-        let bytes = serde_json::to_vec(&st.reg).expect("registry serializes");
-        self.registry_writer.save(bytes);
+        self.registry_writer.save(persistence::registry(st));
     }
 
     /// Acknowledged mutations wait here without holding the state lock or blocking the executor.
@@ -267,7 +264,7 @@ impl Core {
         self.wait_for_save().await.map(drop)
     }
 
-    async fn wait_for_save(&self) -> Result<io::Result<()>, crate::rpc::RpcError> {
+    pub(crate) async fn wait_for_save(&self) -> Result<io::Result<()>, crate::rpc::RpcError> {
         tokio::time::timeout(Duration::from_secs(10), self.registry_writer.flush()).await.map_err(|_| {
             crate::rpc::RpcError::new(
                 "unavailable",
@@ -381,6 +378,7 @@ impl Core {
             self.remove(&mut st, id);
         }
         self.prune(&mut st);
+        st.reg.holds.clear(); // left: only those of programs that are gone
         self.save(&st);
         Ok(())
     }
@@ -494,10 +492,13 @@ impl Core {
                 continue;
             }
             adopted.push(id);
+            let hold = st.reg.holds.remove(&id);
             if let Some(saved) = st.reg.drafts.remove(&id)
                 && handover
             {
                 st.gates.insert(id, crate::input::Gate::restore(saved));
+            } else if let Some(hold) = hold {
+                st.gates.entry(id).or_default().stage(hold);
             }
             st.reg.terminals.get_mut(&id).expect("ours").holder = Some(instance.to_string());
             let replies = st.reg.replies.remove(&id).unwrap_or_default();
@@ -517,10 +518,11 @@ impl Core {
                 let _ = std::fs::remove_file(self.snapshot_path(id));
                 None
             };
-            let exact = saved.is_some();
+            let fresh = saved.is_some(); // all the tail holds past `replay_from` is new output
+            let whole = fresh && !h.lost_output(tail.len());
             let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
             let replay_from =
-                if exact { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize } else { 0 };
+                if fresh { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize } else { 0 };
             // Through a relay, like live output, so requests the screen doesn't keep are seen.
             let mut relay = Relay::default();
             relay.feed(&mut screen, &tail[replay_from..]);
@@ -528,7 +530,7 @@ impl Core {
             // After a handover the tail is new output nobody answered yet; after a
             // crash it was answered long ago and replies would be typed as garbage.
             let replies = Relay::take_responses(&mut screen);
-            if exact && let Some(link) = st.link(id) {
+            if fresh && let Some(link) = st.link(id) {
                 link.input(id, &replies);
                 st.gates.entry(id).or_default().wrote(&replies);
             }
@@ -539,14 +541,21 @@ impl Core {
             if let Some(on) = relay.win32_input {
                 rec.win32_input = on;
             }
+            let full_screen = screen.alt_screen();
             st.screens.insert(id, screen);
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
             rec.pid = Some(h.pid);
             rec.cols = h.cols;
             rec.rows = h.rows;
-            rec.screen = if exact { "exact" } else { "inexact" }.into();
+            if !whole {
+                rec.screen = "inexact".into(); // for good: what is missing does not come back
+            }
+            if fresh {
+                rec.printed += tail[replay_from..].iter().filter(|b| **b == b'\n').count() as u64;
+                rec.full_screen |= full_screen;
+            }
             let spawning = rec.reason.is_some() || st.pending.contains_key(&id);
-            if exact {
+            if fresh {
                 // Every handover report is fresh, including endpoints followed by idle.
                 for r in &reports {
                     let rec = st.reg.terminals.get_mut(&id).expect("live id");
@@ -584,7 +593,7 @@ impl Core {
             }
             match h.exit {
                 Some(exit) => exited.push((id, exit)),
-                None if !exact => nudge.push((id, h.cols, h.rows)),
+                None if !whole => nudge.push((id, h.cols, h.rows)),
                 None => {}
             }
         }
@@ -826,7 +835,7 @@ impl Core {
         } else {
             self.news(st, id);
             let _ = self.jobs.send(crate::notes::Job::Orphaned(id));
-            crate::remote::orphaned_afar(self, st, id); // before `--rm` forgets where it reached
+            crate::remote::orphaned_afar(st, id); // before `--rm` forgets where it reached
         }
         if let (Some(relay), Some(screen)) = (st.relays.get_mut(&id), st.screens.get_mut(&id)) {
             relay.flush(screen);

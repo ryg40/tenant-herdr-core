@@ -46,6 +46,8 @@ pub struct Gate {
     /// Text `terminal.type` left in the input: no send, note or Enter key goes in until a person presses Enter,
     /// its program ends, or it is explicitly released.
     staged: Option<Staged>,
+    /// The hold of text about to go out: saved first, so no crash leaves the text without it.
+    pub(super) staging: Option<Staged>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -203,10 +205,16 @@ impl Gate {
         self.draft_ended = false;
         self.reply = None;
         self.staged = Some(into);
+        self.staging = None;
     }
 
-    /// Whether text that `terminal.type` left still holds `t`'s input: nobody pressed Enter or released it, its
-    /// program instance still runs, and when typed past the terminal's shell, that shell is not back in front.
+    /// The hold a crash must keep.
+    pub(crate) fn saved_hold(&self) -> Option<Staged> {
+        self.staged.or(self.staging)
+    }
+
+    /// Whether a hold of `terminal.type` is active on `t` (its input can be empty): nobody pressed Enter or released it,
+    /// its program instance still runs, and when typed past the terminal's shell, that shell is not back in front.
     pub(crate) fn staged(&self, t: &Terminal) -> bool {
         t.is_live()
             && !t.program_lost()
@@ -238,10 +246,9 @@ impl Gate {
     }
 
     /// Ends a typed draft that no longer holds `t`, so a program that comes to the front later does not bring it back.
-    pub(crate) fn forget_stale(&mut self, t: &Terminal) {
-        if !self.staged(t) {
-            self.staged = None;
-        }
+    /// True when it ended one.
+    pub(crate) fn forget_stale(&mut self, t: &Terminal) -> bool {
+        !self.staged(t) && self.staged.take().is_some()
     }
 
     /// Whether `bytes` carries a plain Enter press as the draft gate parses viewer input.

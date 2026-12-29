@@ -370,6 +370,36 @@
         ],
         "type": "object"
       },
+      "HoldReason": {
+        "description": "What held a send before it typed.",
+        "oneOf": [
+          {
+            "const": "settle",
+            "description": "A starting agent's screen had not gone still yet (its first 10 s; at most 5 s).",
+            "type": "string"
+          },
+          {
+            "const": "queue",
+            "description": "Another send or input to the same terminal went first.",
+            "type": "string"
+          },
+          {
+            "const": "quiet",
+            "description": "The quiet pause after a person's last key.",
+            "type": "string"
+          },
+          {
+            "const": "draft",
+            "description": "A person's unsent draft: the time past the quiet pause, at most `draft_wait` after their last key. Or\na hold of `hc type` that is still active: at most `draft_wait` after the send came.",
+            "type": "string"
+          },
+          {
+            "const": "gap",
+            "description": "The short gap after a person's Enter or clear (at most 200 ms).",
+            "type": "string"
+          }
+        ]
+      },
       "HolderInfo": {
         "properties": {
           "current": {
@@ -402,7 +432,8 @@
       "IdleOrWorking": {
         "enum": [
           "idle",
-          "working"
+          "working",
+          "done"
         ],
         "type": "string"
       },
@@ -745,7 +776,7 @@
             "type": "string"
           },
           "why": {
-            "description": "Why only the screen: \"working\", \"blocked\" or \"error\" (a full-screen app\nis not scrolled in these states).",
+            "description": "Why it is incomplete. Only the screen: \"working\", \"blocked\" or \"error\"\n(a full-screen app is not scrolled in these states). Stitched: \"gap\" (it\nscrolled past blank rows taller than the screen, like a picture; text on\nboth sides is there, rows in between may be missing) or \"unaligned\" (it\nlost its place; what it read before that is there).",
             "type": [
               "string",
               "null"
@@ -926,7 +957,7 @@
             "type": "integer"
           },
           "screen": {
-            "description": "\"exact\", or \"inexact\" after a core crash (older history may be missing).",
+            "description": "\"exact\", or \"inexact\" once history may be missing: after a core crash, or a planned restart\nduring which the program printed more than its holder keeps (1 MiB).",
             "type": "string"
           },
           "signal": {
@@ -1021,6 +1052,23 @@
       },
       "SendResult": {
         "properties": {
+          "held_ms": {
+            "description": "Milliseconds from the moment the core took the send until it began to type.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hold_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoldReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The wait that took the largest part of `held_ms`; null when the core did not wait."
+          },
           "started": {
             "description": "Whether it went `working` within a few seconds; null when it doesn't\nreport status, so nobody can tell.",
             "type": [
@@ -1054,7 +1102,8 @@
           }
         },
         "required": [
-          "turn"
+          "turn",
+          "held_ms"
         ],
         "type": "object"
       },
@@ -1407,7 +1456,7 @@
             "type": "integer"
           },
           "screen": {
-            "description": "\"exact\", or \"inexact\" after a core crash (older history may be missing).",
+            "description": "\"exact\", or \"inexact\" once history may be missing: after a core crash, or a planned restart\nduring which the program printed more than its holder keeps (1 MiB).",
             "type": "string"
           },
           "signal": {
@@ -1489,6 +1538,52 @@
         ],
         "type": "object"
       },
+      "TypeResult": {
+        "properties": {
+          "held_ms": {
+            "description": "Milliseconds from the moment the core took the text until it queued it to the holder.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hold_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoldReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The wait that took the largest part of `held_ms` (`queue`: another input went first); null when the core did not wait."
+          },
+          "released": {
+            "description": "With `release`: whether a held draft was present and ended.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "The program's status word at queue time, or when `release` ran (null: it never said).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn": {
+            "description": "The turn at queue time, or when `release` ran.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turn",
+          "held_ms"
+        ],
+        "type": "object"
+      },
       "WaitResult": {
         "properties": {
           "children": {
@@ -1541,6 +1636,10 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "uncertain": {
+            "description": "The connection to a machine dropped or was away during the wait: the text\n(with `output`) or a child's news (with `children` any) may have come unseen,\nor a machine gave no answer for the children there (`children`), so read\nbefore deciding. Absent means false.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1560,7 +1659,7 @@
       "name": "Apache-2.0"
     },
     "title": "herdr-core",
-    "version": "0.1.22"
+    "version": "0.1.24"
   },
   "methods": [
     {
@@ -2561,7 +2660,7 @@
       }
     },
     {
-      "description": "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. Refuses a blocked program unless `force`.",
+      "description": "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. `no_draft_wait`: type at once (still up to 200 ms after their Enter or clear), so an unsent draft is submitted with the text. An active hold of `terminal.type` stops it until a person presses Enter, its program ends, or `terminal.type` with `release` ends the hold, past `draft_wait` too: then `draft_held`, nothing typed and nothing pending (at once with `no_draft_wait`). Refuses a blocked program unless `force`, before any condition. `if`, `if_app` and `if_record` are checked once, as typing starts, else `status_mismatch` (nothing typed); with `if` done, `if_app` or `if_record` a shell detected in front refuses too (Unix). Then the paste and Enter go with no new check. Success means both were queued for the running program. An `unavailable` or `finished` error says what is known: nothing went in, only a part (the text without its Enter), or, when it may already have happened (a save that timed out, a cancel after forwarding to another machine, a lost or late answer of it), perhaps all: read before you send again. An older core on the terminal's machine can report success for lost input: releases up to 0.1.23, told apart by `rpc.discover` of that core (no `uncertain` in `WaitResult`); for another build, know its commit. A machine whose core can't check them gives `needs_update`.",
       "errors": [
         {
           "code": -32000,
@@ -2604,6 +2703,20 @@
             "kind": "status_mismatch"
           },
           "message": "status_mismatch"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "draft_held"
+          },
+          "message": "draft_held"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
         },
         {
           "code": -32602,
@@ -2653,7 +2766,7 @@
           }
         },
         {
-          "description": "Only type if the status is exactly this.",
+          "description": "Only type if the status is exactly this. With done, --if-app or --if-record, the program must also still be in front as typing starts (Unix): its shell back in front, or a foreground hc cannot read, refuses.",
           "name": "if",
           "required": false,
           "schema": {
@@ -2665,7 +2778,41 @@
                 "type": "null"
               }
             ],
-            "description": "Only type if the status is exactly this."
+            "description": "Only type if the status is exactly this. With done, --if-app or --if-record, the program must also still be in front as typing starts (Unix): its shell back in front, or a foreground hc cannot read, refuses."
+          }
+        },
+        {
+          "description": "Only type if the status names this app (OSC 7501 `app`).",
+          "name": "if_app",
+          "required": false,
+          "schema": {
+            "description": "Only type if the status names this app (OSC 7501 `app`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only type if each of these child records is there with exactly this title, id=title (repeatable).",
+          "name": "if_record",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Only type if each of these child records is there with exactly this title, id=title (repeatable).",
+            "type": "object"
+          }
+        },
+        {
+          "description": "Type at once (still up to 200 ms after a person's Enter or clear): no wait for their quiet pause or unsent draft, which is then submitted too.",
+          "name": "no_draft_wait",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Type at once (still up to 200 ms after a person's Enter or clear): no wait for their quiet pause or unsent draft, which is then submitted too.",
+            "type": "boolean"
           }
         },
         {
@@ -2714,6 +2861,182 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SendResult"
+        }
+      }
+    },
+    {
+      "description": "Type text with no Enter (pasted where the program takes a paste), after ~3 s of quiet. Refuses a control character; then, as `terminal.send` does as typing starts, a blocked program unless `force`, and `if`, `if_app`, `if_record`. The reply means the core checked the conditions, queued the text to the terminal's holder, and staged the hold; `status` and `turn` are those at queue time. Read the screen (`terminal.read` / `hc read`) to see the text in the input. The text is a held draft: sends wait (failing with `draft_held` past `draft_wait`), parent notes stay pending and retry, and `terminal.keys` or `terminal.interrupt` sending Enter refuse with `draft_held`, until a person presses Enter (viewer input), the program ends or is replaced, the terminal's shell returns to the front (Unix, when typed past it with a readable foreground), or `release: true` ends the hold. The hold is saved before the text goes out and survives a core restart or crash; if it cannot be saved, nothing is typed (`unavailable`). An older core on the terminal's machine (see `terminal.send`) loses the hold in a crash. Guessed clears (`ctrl+u`, `ctrl+c`, `Esc Esc`, erasing to zero) keep the hold. A viewer that types is a person for the core. With `release: true`, types nothing, ends any hold, and reports `released`. Another type while held: `draft_present`. Cancelling locally before the first frame types nothing; after forwarding to another machine, a timeout or cancel returns `unavailable` with an uncertain outcome — a second type gives `draft_present` only while the hold is still active; read the screen before a retry. A machine whose core lacks it gives `needs_update`.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "blocked"
+          },
+          "message": "blocked"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "status_mismatch"
+          },
+          "message": "status_mismatch"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "draft_present"
+          },
+          "message": "draft_present"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cancelled"
+          },
+          "message": "cancelled"
+        }
+      ],
+      "name": "terminal.type",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Type even if the program is blocked (it may answer its dialog).",
+          "name": "force",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Type even if the program is blocked (it may answer its dialog).",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Only type if the status is exactly this. With done, --if-app or --if-record, the program must also still be in front as typing starts (Unix): its shell back in front, or a foreground hc cannot read, refuses.",
+          "name": "if",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IdleOrWorking"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only type if the status is exactly this. With done, --if-app or --if-record, the program must also still be in front as typing starts (Unix): its shell back in front, or a foreground hc cannot read, refuses."
+          }
+        },
+        {
+          "description": "Only type if the status names this app (OSC 7501 `app`).",
+          "name": "if_app",
+          "required": false,
+          "schema": {
+            "description": "Only type if the status names this app (OSC 7501 `app`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only type if each of these child records is there with exactly this title, id=title (repeatable).",
+          "name": "if_record",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Only type if each of these child records is there with exactly this title, id=title (repeatable).",
+            "type": "object"
+          }
+        },
+        {
+          "description": "End a held draft left by `hc type` without typing anything. For the owner or a helper that knows the input is empty.",
+          "name": "release",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "End a held draft left by `hc type` without typing anything. For the owner or a helper that knows the input is empty.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Typed as it is, with no Enter: one line of text, no control characters. Omit with `--release`.",
+          "name": "text",
+          "required": false,
+          "schema": {
+            "description": "Typed as it is, with no Enter: one line of text, no control characters. Omit with `--release`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TypeResult"
         }
       }
     },
@@ -2840,7 +3163,7 @@
       }
     },
     {
-      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft.",
+      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). Success means every key was queued for the running program. An `unavailable` or `finished` error says what is known: none went in, only a part, or, when it may already have happened (a save that timed out, a lost or late answer of another machine), perhaps all: read before you press again. An older core on the terminal's machine can report success for lost input (see `terminal.send`). A machine whose core can't check these conditions gives `needs_update`.",
       "errors": [
         {
           "code": -32000,
@@ -2871,6 +3194,27 @@
           "message": "unavailable"
         },
         {
+          "code": -32000,
+          "data": {
+            "kind": "status_mismatch"
+          },
+          "message": "status_mismatch"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "draft_held"
+          },
+          "message": "draft_held"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
           "code": -32602,
           "data": {
             "kind": "invalid_params"
@@ -2889,6 +3233,42 @@
               "string",
               "null"
             ]
+          }
+        },
+        {
+          "description": "Only press if the status names this app (OSC 7501 `app`).",
+          "name": "if_app",
+          "required": false,
+          "schema": {
+            "description": "Only press if the status names this app (OSC 7501 `app`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix).",
+          "name": "if_blocked",
+          "required": false,
+          "schema": {
+            "description": "Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only press if each of these child records is there with exactly this title, id=title (repeatable).",
+          "name": "if_record",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Only press if each of these child records is there with exactly this title, id=title (repeatable).",
+            "type": "object"
           }
         },
         {
@@ -2921,7 +3301,7 @@
       }
     },
     {
-      "description": "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates.",
+      "description": "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates. Its success and its `unavailable` errors mean what they do for `terminal.keys`. Refuses with `draft_held` while a `terminal.type` draft is held if the terminal's stop key is Enter.",
       "errors": [
         {
           "code": -32000,
@@ -2950,6 +3330,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "draft_held"
+          },
+          "message": "draft_held"
         },
         {
           "code": -32602,
@@ -4097,6 +4484,13 @@
             "kind": "incompatible"
           },
           "message": "incompatible"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
         }
       ],
       "name": "machine.add",
@@ -4235,6 +4629,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
         }
       ],
       "name": "machine.rename",
@@ -4275,6 +4676,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
         }
       ],
       "name": "machine.rm",

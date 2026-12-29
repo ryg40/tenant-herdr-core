@@ -339,6 +339,21 @@ fn terminals_on_another_machine_work_like_local_ones() {
     assert_eq!(s.err(&["--json", "read", "nope/t1"]).1["error"]["kind"], "machine_unknown");
 }
 
+#[test]
+fn labels_of_a_terminal_on_another_machine_are_never_taken_for_addresses() {
+    let (_rohan, s) = with_rohan();
+    let t = run(&s, &["--on", "rohan", "--label", "from=ci", "--label", "parent=rohan/main", "sleep", "100"]);
+    let labels = json!({"from": "ci", "parent": "rohan/main"});
+    assert_eq!(get(&s, &t)["labels"], labels);
+    let mirrored = |t: &str| {
+        let snap = s.connect().call(1, "events.subscribe", json!({"terminal": t}))["result"]["terminals"][0].clone();
+        assert_eq!((&snap["address"], &snap["labels"]), (&json!(t), &labels), "{snap}");
+    };
+    mirrored(&t);
+    s.json(&["machine", "rename", "rohan", "vega"]);
+    mirrored("vega/t1");
+}
+
 /// A local agent (it reports status; what is typed into it shows on its
 /// screen) that starts `child` on rohan; returns both addresses.
 fn parent_with_child_on_rohan(s: &Session, child: &str) -> (String, String) {
@@ -564,6 +579,20 @@ fn a_child_ends_with_its_parent_on_another_machine_too() {
         s.cmd().env("HC_TERMINAL_ID", &parent).args(["run", "--bg", "--on", "rohan", "sleep", "100"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     touch(&s, "go");
+    wait_until("the child there ended", || get(&rohan, "t1")["state"] == "finished");
+}
+
+#[test]
+fn a_child_there_ends_with_its_parent_even_if_the_core_here_restarted_meanwhile() {
+    let (rohan, s) = with_rohan();
+    let (parent, _) = parent_with_child_on_rohan(&s, "sleep 100");
+    std::fs::write(s.root.join("down"), "").unwrap();
+    rohan.hc(&["server", "restart"]);
+    wait_until("rohan unreachable", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
+    s.json(&["kill", &parent]);
+    restart(&s);
+    assert_eq!(get(&rohan, "t1")["state"], "live");
+    std::fs::remove_file(s.root.join("down")).unwrap();
     wait_until("the child there ended", || get(&rohan, "t1")["state"] == "finished");
 }
 
@@ -870,6 +899,90 @@ fn a_run_or_wait_there_rides_out_a_dropped_line() {
     let out = waiting.join().unwrap();
     let r: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     assert_eq!(r["reason"], "exit", "{r} / {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_wait_for_output_there_still_wants_that_text_after_a_dropped_line() {
+    let (rohan, s) = with_rohan();
+    let body = script(&s, "r state=idle; w go; while :; do echo now-ready; sleep 0.1; done");
+    let t = run(&s, &["--on", "rohan", "sh", "-c", &body]);
+    wait_until("it reports", || get(&s, &t)["reported"] == true);
+    let drop_line = || {
+        std::thread::sleep(std::time::Duration::from_millis(300)); // the waits are there
+        rohan.hc(&["server", "restart"]);
+        wait_until("rohan back", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    };
+    let ready = in_background(&s, "", &["wait", &t, "--output", "now-ready", "--timeout", "20"]);
+    let never = in_background(&s, "", &["wait", &t, "--output", "never-printed", "--timeout", "20"]);
+    drop_line();
+    touch(&s, "go");
+    let ready = ready.join().unwrap();
+    assert_eq!((&ready["reason"], &ready["uncertain"]), (&json!("output"), &Value::Null), "{ready}");
+    s.json(&["kill", &t]);
+    let never = never.join().unwrap();
+    assert_eq!(
+        (&never["reason"], &never["uncertain"]),
+        (&json!("exit"), &json!(true)),
+        "it may have missed it: {never}"
+    );
+}
+
+#[test]
+fn a_wait_for_children_there_still_waits_for_them_after_a_dropped_line() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    let (ssh, line_pid) = recording_ssh(&s, &rohan);
+    s.env.extend([("HC_SSH".into(), ssh), ("HC_RECONNECT_MS".into(), "200".into())]);
+    s.json(&["machine", "add", "rohan"]);
+    // Parent and child are both `t1` at home: only the machine tells them apart.
+    let (parent, child) = parent_with_child_on_rohan(&s, &script(&s, "r state=working; w go; r state=idle; sleep 100"));
+    let waiting = in_background(&s, &parent, &["wait", "--children", "any", "--timeout", "8"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // The line alone goes: rohan's core, and what it was asked before, stay up.
+    let pid = || std::fs::read_to_string(&line_pid).unwrap().trim().parse::<i32>().unwrap();
+    let old = pid();
+    assert_eq!(unsafe { libc::kill(old, libc::SIGKILL) }, 0);
+    wait_until("redialed", || pid() != old && s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    touch(&s, "go");
+    let r = waiting.join().unwrap();
+    assert_eq!((&r["reason"], &r["children"][0]["terminal"]), (&json!("children"), &json!(child)), "{r}");
+    assert_eq!(r["uncertain"], true, "the lost line may have told of another child: {r}");
+}
+
+#[test]
+fn a_wait_for_children_there_says_when_the_line_may_have_hidden_their_news() {
+    let (rohan, s) = with_rohan();
+    let config = s.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "machine_timeout = 1\n").unwrap();
+    let (parent, _) = parent_with_child_on_rohan(&s, &script(&s, "r state=working; w go; exit 3"));
+    let state = || s.json(&["machine", "ls"])["machines"][0]["state"].clone();
+    let drop_line = || {
+        std::thread::sleep(std::time::Duration::from_millis(500)); // the wait is there
+        std::fs::write(s.root.join("down"), "").unwrap();
+        restart(&rohan);
+        wait_until("rohan unreachable", || state() == "unreachable");
+    };
+    // Still away when the time is up.
+    let waiting = in_background(&s, &parent, &["wait", "--children", "any", "--timeout", "2"]);
+    drop_line();
+    let r = waiting.join().unwrap();
+    assert_eq!((&r["reason"], &r["uncertain"]), (&json!("timeout"), &json!(true)), "{r}");
+
+    // The only child exits meanwhile: that much is known once the line is back.
+    std::fs::remove_file(s.root.join("down")).unwrap();
+    wait_until("rohan back", || state() == "connected");
+    let waiting = in_background(&s, &parent, &["wait", "--children", "any", "--timeout", "60"]);
+    drop_line();
+    touch(&s, "go");
+    wait_until("it exited there", || get(&rohan, "t1")["state"] == "finished");
+    std::thread::sleep(std::time::Duration::from_millis(300)); // that core has its note for the parent ready
+    std::fs::remove_file(s.root.join("down")).unwrap();
+    let back = std::time::Instant::now();
+    let r = waiting.join().unwrap();
+    assert_eq!((&r["children"], &r["uncertain"]), (&json!([]), &json!(true)), "{r}");
+    assert!(back.elapsed() < std::time::Duration::from_secs(20), "waited on for nothing: {:?}", back.elapsed());
 }
 
 #[test]

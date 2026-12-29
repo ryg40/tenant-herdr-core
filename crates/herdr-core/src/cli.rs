@@ -54,8 +54,8 @@ still gets them.";
 /// What `hc type --help` says after its options: its refusals and what ends the draft it leaves.
 const TYPE_HELP: &str = "\
 A blocked program is refused first (exit 9), then --if, --if-app and
---if-record as hc send checks them (exit 10), then text that an earlier hc
-type left and nobody sent or released (exit 13). A control character is
+--if-record as hc send checks them (exit 10), then a hold of an earlier hc
+type that is still active (exit 13). A control character is
 refused (exit 6). A refusal types nothing.
 
 A reply means the core checked the conditions, queued the text to the
@@ -305,15 +305,16 @@ fn interactive(json: bool) -> bool {
 
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
-    client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
+    let check_first = client::check_first(method, &params);
+    client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, check_first, e))
 }
 
 /// A call that an older core would refuse or carry out without what it doesn't know: it asks the core for
 /// `feature` first, on the same connection.
 fn call_needing(paths: &Paths, feature: &str, lacks: &str, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
-    let closed = |e| client::explain_closed(paths, e);
-    let hello = client::call(&stream, "hello", json!({})).map_err(closed)?;
+    let closed = |check_first| move |e| client::explain_closed(paths, check_first, e);
+    let hello = client::call(&stream, "hello", json!({})).map_err(closed(None))?;
     if !hello["features"].as_array().is_some_and(|f| f.iter().any(|f| f == feature)) {
         return Err(RpcError::new(
             "needs_update",
@@ -321,7 +322,8 @@ fn call_needing(paths: &Paths, feature: &str, lacks: &str, method: &str, params:
             "nothing was typed; restart the core on this hc (hc server restart), then retry",
         ));
     }
-    client::call(&stream, method, params).map_err(closed)
+    let check_first = client::check_first(method, &params);
+    client::call(&stream, method, params).map_err(closed(check_first))
 }
 
 /// A send with conditions that an older core would ignore.

@@ -317,7 +317,9 @@ impl Core {
         // One notch: a view that close to the bottom still moves all of it,
         // so one notch up puts it back exactly. Judge the last frame of the
         // step: a notch may redraw via in-between frames ("loading...").
-        self.wheel(id, false, 1);
+        if !self.wheel(id, false, 1) {
+            return None; // nobody to scroll it: a still screen would look like the top
+        }
         let started = Instant::now();
         let probe = loop {
             match self.next_page(id, started, &mut pace, deadline, true).await {
@@ -348,7 +350,10 @@ impl Core {
         let mut blank: Option<usize> = None;
         'scroll: while history.len() < want {
             let before = self.lock().output_seq.get(&id).copied();
-            self.wheel(id, true, NOTCHES);
+            if !self.wheel(id, true, NOTCHES) {
+                valid = false;
+                break 'scroll;
+            }
             ups += NOTCHES;
             let started = Instant::now();
             loop {
@@ -435,13 +440,12 @@ impl Core {
         let _ = self.quiet_page(id, Instant::now() + MAX_PACE * 2).await;
     }
 
-    fn wheel(&self, id: u32, up: bool, notches: usize) {
+    /// False if it could not be queued for the program.
+    fn wheel(&self, id: u32, up: bool, notches: usize) -> bool {
         let mut st = self.lock();
-        let Some(wheel) = st.screens.get(&id).map(|screen| screen.wheel(up).repeat(notches)) else { return };
+        let Some(wheel) = st.screens.get(&id).map(|screen| screen.wheel(up).repeat(notches)) else { return false };
         st.gates.entry(id).or_default().wrote(&wheel);
-        if let Some(link) = st.link(id) {
-            link.input(id, &wheel);
-        }
+        st.link(id).is_some_and(|link| link.input(id, &wheel))
     }
 
     fn rows(&self, id: u32) -> Option<Vec<String>> {

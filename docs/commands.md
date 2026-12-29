@@ -692,8 +692,8 @@ Options:
   -h, --help                  Print help
 
 A blocked program is refused first (exit 9), then --if, --if-app and
---if-record as hc send checks them (exit 10), then text that an earlier hc
-type left and nobody sent or released (exit 13). A control character is
+--if-record as hc send checks them (exit 10), then a hold of an earlier hc
+type that is still active (exit 13). A control character is
 refused (exit 6). A refusal types nothing.
 
 A reply means the core checked the conditions, queued the text to the

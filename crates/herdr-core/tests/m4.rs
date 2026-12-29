@@ -452,6 +452,29 @@ fn an_abandoned_draft_send_never_types_and_does_not_hold_up_interrupt() {
 }
 
 #[test]
+fn a_send_cancelled_after_it_went_in_on_another_machine_does_not_say_send_again() {
+    use herdr_core::wire;
+    let rohan = session();
+    let mut s = session();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let t = run(&rohan, &format!("r state=working; {BYTES}"));
+    wait_until("reported", || get(&rohan, &t)["reported"] == true);
+    let mut caller = common::framed::Framed::open(&s);
+    let send = json!({"jsonrpc": "2.0", "id": 42, "method": "terminal.send",
+        "params": {"terminal": format!("rohan/{t}"), "text": "z", "wait": true, "timeout": 30}});
+    caller.send(0, wire::DATA, send.to_string().as_bytes());
+    shows(&rohan, &t, "0d"); // the text and its Enter are in; the send waits for the turn there
+    let cancel = json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 42}});
+    caller.send(0, wire::DATA, cancel.to_string().as_bytes());
+    let (_, _, reply) = caller.read(Duration::from_secs(10)).expect("an answer to the cancelled send");
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!((&reply["id"], &reply["error"]["data"]["kind"]), (&json!(42), &json!("unavailable")), "{reply}");
+    let hint = reply["error"]["data"]["hint"].as_str().unwrap();
+    assert!(hint.contains("may"), "it may be in: {hint}");
+}
+
+#[test]
 fn half_closed_callers_keep_their_sends() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::Shutdown;

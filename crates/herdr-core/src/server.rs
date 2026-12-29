@@ -19,7 +19,7 @@ tokio::task_local! {
 
 pub(crate) fn check_cancelled() -> Result<(), RpcError> {
     if SEND_CANCELLED.try_with(|c| c.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false) {
-        Err(RpcError::new("cancelled", "send cancelled before typing", "send again if still needed"))
+        Err(RpcError::new("cancelled", "cancelled before anything was typed", "run it again if still needed"))
     } else {
         Ok(())
     }
@@ -365,8 +365,9 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
 
 async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
-    // Execs and puts running for this connection by request id: they end when it
-    // closes, or when it gives up on one (`$/cancelRequest`).
+    // Execs, puts and waits running for this connection by request id: they end when it
+    // closes, or when it gives up on one (`$/cancelRequest`). A wait left behind would
+    // take a child's news as seen by a caller that never hears it.
     let mut execs = Execs::default();
     let mut sends = Sends::default();
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
@@ -417,7 +418,7 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                     continue;
                 }
                 let task = tokio::spawn(call);
-                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put")) {
+                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put" | "terminal.wait")) {
                     execs.0.retain(|(_, exec)| !exec.is_finished());
                     execs.0.push((request["id"].to_string(), task.abort_handle()));
                 }

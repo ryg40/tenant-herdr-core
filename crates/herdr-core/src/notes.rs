@@ -265,8 +265,9 @@ impl Core {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(e) => {
-                    // Text `hc type` typed holds the input past draft_wait: look again in a moment.
-                    if e.kind == "draft_held" {
+                    // Text `hc type` typed holds the input past draft_wait, or nothing links
+                    // us to its program: look again in a moment.
+                    if matches!(e.kind.as_str(), "draft_held" | "unavailable") {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                     continue; // it got busy while we waited for quiet: try again

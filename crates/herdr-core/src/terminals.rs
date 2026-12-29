@@ -46,7 +46,8 @@ pub struct Terminal {
     pub reason: Option<String>,
     pub created_ms: u64,
     pub finished_ms: Option<u64>,
-    /// "exact", or "inexact" after a core crash (older history may be missing).
+    /// "exact", or "inexact" once history may be missing: after a core crash, or a planned restart
+    /// during which the program printed more than its holder keeps (1 MiB).
     pub screen: String,
     pub cols: u16,
     pub rows: u16,
@@ -214,8 +215,16 @@ pub struct Registry {
     /// Viewer drafts saved only for planned handover; older cores ignore this field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub drafts: BTreeMap<u32, crate::input::SavedGate>,
+    /// Holds of `terminal.type` read at start, until adopted; written from the live gates, so a crash
+    /// keeps them. Not in `drafts`: those are whole gates, true only at a handover.
+    #[serde(default, skip_serializing)]
+    pub holds: BTreeMap<u32, crate::input::Staged>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub replies: BTreeMap<u32, Vec<u8>>,
+    /// Parents here that finished, by the machine (core id) that has not yet answered
+    /// that it knows; older cores ignore this field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub orphaned_afar: BTreeMap<String, std::collections::BTreeSet<u32>>,
 }
 
 #[derive(Default)]

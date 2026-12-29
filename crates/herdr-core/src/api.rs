@@ -11,6 +11,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const GENERATION: u32 = 1;
@@ -112,19 +113,19 @@ methods! { Ctx<'_>;
         "Open a raw stream to a live terminal on this framed connection (see `hello` with `framed`). Loss ends the stream even when kept; reattach after the restarted event.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed"];
     "terminal.send" => terminal_send, SendParams => SendResult,
-        "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. `no_draft_wait`: type at once (still up to 200 ms after their Enter or clear), so an unsent draft is submitted with the text. Text `terminal.type` typed holds it until a person presses Enter, its program ends, or `terminal.type` with `release` ends the hold, past `draft_wait` too: then `draft_held`, nothing typed (at once with `no_draft_wait`). Refuses a blocked program unless `force`, before any condition. `if`, `if_app` and `if_record` are checked once, as typing starts, else `status_mismatch` (nothing typed); with `if` done, `if_app` or `if_record` a shell detected in front refuses too (Unix). Then the paste and Enter go with no new check. A machine whose core can't check them gives `needs_update`.",
+        "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. `no_draft_wait`: type at once (still up to 200 ms after their Enter or clear), so an unsent draft is submitted with the text. An active hold of `terminal.type` stops it until a person presses Enter, its program ends, or `terminal.type` with `release` ends the hold, past `draft_wait` too: then `draft_held`, nothing typed and nothing pending (at once with `no_draft_wait`). Refuses a blocked program unless `force`, before any condition. `if`, `if_app` and `if_record` are checked once, as typing starts, else `status_mismatch` (nothing typed); with `if` done, `if_app` or `if_record` a shell detected in front refuses too (Unix). Then the paste and Enter go with no new check. Success means both were queued for the running program. An `unavailable` or `finished` error says what is known: nothing went in, only a part (the text without its Enter), or, when it may already have happened (a save that timed out, a cancel after forwarding to another machine, a lost or late answer of it), perhaps all: read before you send again. An older core on the terminal's machine can report success for lost input: releases up to 0.1.23, told apart by `rpc.discover` of that core (no `uncertain` in `WaitResult`); for another build, know its commit. A machine whose core can't check them gives `needs_update`.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "draft_held", "needs_update", "invalid_params", "config", "cancelled"];
     "terminal.type" => terminal_type, TypeParams => TypeResult,
-        "Type text with no Enter (pasted where the program takes a paste), after ~3 s of quiet. Refuses a control character; then, as `terminal.send` does as typing starts, a blocked program unless `force`, and `if`, `if_app`, `if_record`. The reply means the core checked the conditions, queued the text to the terminal's holder, and staged the hold; `status` and `turn` are those at queue time. Read the screen (`terminal.read` / `hc read`) to see the text in the input. The text is a held draft: sends wait (failing with `draft_held` past `draft_wait`), parent notes stay pending and retry, and `terminal.keys` or `terminal.interrupt` sending Enter refuse with `draft_held`, until a person presses Enter (viewer input), the program ends or is replaced, the terminal's shell returns to the front (Unix, when typed past it with a readable foreground), or `release: true` ends the hold. Guessed clears (`ctrl+u`, `ctrl+c`, `Esc Esc`, erasing to zero) keep the hold. A viewer that types is a person for the core. With `release: true`, types nothing, ends any hold, and reports `released`. Another type while held: `draft_present`. Cancelling locally before the first frame types nothing; after forwarding to another machine, a timeout or cancel returns `unavailable` with an uncertain outcome — a second type gives `draft_present` only while the hold is still active; read the screen before a retry. A machine whose core lacks it gives `needs_update`.",
+        "Type text with no Enter (pasted where the program takes a paste), after ~3 s of quiet. Refuses a control character; then, as `terminal.send` does as typing starts, a blocked program unless `force`, and `if`, `if_app`, `if_record`. The reply means the core checked the conditions, queued the text to the terminal's holder, and staged the hold; `status` and `turn` are those at queue time. Read the screen (`terminal.read` / `hc read`) to see the text in the input. The text is a held draft: sends wait (failing with `draft_held` past `draft_wait`), parent notes stay pending and retry, and `terminal.keys` or `terminal.interrupt` sending Enter refuse with `draft_held`, until a person presses Enter (viewer input), the program ends or is replaced, the terminal's shell returns to the front (Unix, when typed past it with a readable foreground), or `release: true` ends the hold. The hold is saved before the text goes out and survives a core restart or crash; if it cannot be saved, nothing is typed (`unavailable`). An older core on the terminal's machine (see `terminal.send`) loses the hold in a crash. Guessed clears (`ctrl+u`, `ctrl+c`, `Esc Esc`, erasing to zero) keep the hold. A viewer that types is a person for the core. With `release: true`, types nothing, ends any hold, and reports `released`. Another type while held: `draft_present`. Cancelling locally before the first frame types nothing; after forwarding to another machine, a timeout or cancel returns `unavailable` with an uncertain outcome — a second type gives `draft_present` only while the hold is still active; read the screen before a retry. A machine whose core lacks it gives `needs_update`.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "draft_present", "needs_update", "invalid_params", "cancelled"];
     "terminal.wait" => terminal_wait, WaitParams => crate::wait::WaitResult,
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
         errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable"];
     "terminal.keys" => terminal_keys, KeysParams => KeysResult,
-        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). A machine whose core can't check these conditions gives `needs_update`.",
+        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). Success means every key was queued for the running program. An `unavailable` or `finished` error says what is known: none went in, only a part, or, when it may already have happened (a save that timed out, a lost or late answer of another machine), perhaps all: read before you press again. An older core on the terminal's machine can report success for lost input (see `terminal.send`). A machine whose core can't check these conditions gives `needs_update`.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "status_mismatch", "draft_held", "needs_update", "invalid_params"];
     "terminal.interrupt" => terminal_interrupt, InterruptParams => InterruptResult,
-        "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates. Refuses with `draft_held` while a `terminal.type` draft is held if the terminal's stop key is Enter.",
+        "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates. Its success and its `unavailable` errors mean what they do for `terminal.keys`. Refuses with `draft_held` while a `terminal.type` draft is held if the terminal's stop key is Enter.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "draft_held", "invalid_params"];
     "terminal.put" => terminal_put, PutParams => PutResult,
         "Write bytes to a file beside a live terminal, on its machine, for its program to read (a pasted image). Lands in a folder of its own, removed with the terminal; the name is kept (a suffix when taken). On a direct route with chunk support, the timeout applies to each piece. A core sending the whole file to a relay applies its machine timeout to that call. Types nothing: paste the path yourself.",
@@ -164,7 +165,7 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
-        errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible"];
+        errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible", "internal"];
     "machine.list" => machine_list, Empty => MachineListResult,
         "The machines this core has added.",
         errors [];
@@ -173,10 +174,10 @@ methods! { Ctx<'_>;
         errors ["machine_unknown"];
     "machine.rename" => machine_rename, MachineRenameParams => crate::machines::Machine,
         "Give a machine a new name here. Only this core's name for it changes.",
-        errors ["invalid_params", "name_taken", "machine_unknown"];
+        errors ["invalid_params", "name_taken", "machine_unknown", "internal"];
     "machine.rm" => machine_rm, MachineParams => RemoveResult,
         "Forget a machine. Its terminals keep running there.",
-        errors ["machine_unknown"];
+        errors ["machine_unknown", "internal"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -727,8 +728,9 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             format!("rename it: hc machine rename {} <name>", m.name),
         ));
     }
-    st.machines.push(machine.clone());
-    crate::machines::save(&core.paths.state, &st.machines);
+    let mut machines = st.machines.clone();
+    machines.push(machine.clone());
+    crate::machines::replace(&core.paths.state, &mut st.machines, machines)?;
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
     Ok(machine)
@@ -767,11 +769,12 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         free_name(core, &st, &p.new_name)?;
     }
     let id = st.machines[i].id.clone();
-    st.machines[i].name = p.new_name.clone();
+    let mut machines = st.machines.clone();
+    machines[i].name = p.new_name.clone();
+    crate::machines::replace(&core.paths.state, &mut st.machines, machines)?;
     if p.new_name != p.machine {
         crate::remote::rename_mirror(core, &mut st, &id, &p.machine, &p.new_name);
     }
-    crate::machines::save(&core.paths.state, &st.machines);
     Ok(st.machines[i].clone())
 }
 
@@ -782,9 +785,10 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
-    let gone = st.machines.remove(i);
+    let mut machines = st.machines.clone();
+    let gone = machines.remove(i);
+    crate::machines::replace(&core.paths.state, &mut st.machines, machines)?;
     crate::remote::forget(core, &mut st, &gone.id);
-    crate::machines::save(&core.paths.state, &st.machines);
     let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
     drop(st);
     if last_on_target {

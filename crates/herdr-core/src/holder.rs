@@ -12,7 +12,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const TAIL_BYTES: usize = 1 << 20;
+pub(crate) const TAIL_BYTES: usize = 1 << 20;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
 /// Output queued for a core that reads slowly before programs have to wait for it.
 const BACKLOG_BYTES: usize = 8 << 20;

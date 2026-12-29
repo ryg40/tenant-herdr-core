@@ -33,11 +33,14 @@ type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
 mod put;
 mod run;
 mod viewers;
+mod waiting;
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
 use viewers::{RESIZE_LOST, negotiate_resize, reattach};
 pub use viewers::{Relayed, attach, conn_gone, relay_in};
+pub(crate) use waiting::forward_waiting;
+use waiting::{line_lost, waits};
 
 #[cfg(test)]
 mod tests;
@@ -139,14 +142,16 @@ impl Line {
                 wire::MAX_PAYLOAD >> 20
             )));
         }
+        let in_doubt = crate::input::in_doubt(method, &params);
         let lost = || {
             RpcError::new(
                 "unavailable",
                 format!("lost the line to {machine} during the call"),
-                "it may have happened there; check, then retry",
+                in_doubt.unwrap_or("it may have happened there; check, then retry"),
             )
         };
-        if method == "terminal.type" {
+        let cancellable = matches!(method, "terminal.send" | "terminal.type");
+        if cancellable {
             crate::server::check_cancelled()?;
         }
         let (tx, rx) = oneshot::channel();
@@ -164,22 +169,15 @@ impl Line {
                 RpcError::new(
                     "unavailable",
                     format!("{machine} didn't answer within {} s", deadline.as_secs()),
-                    if matches!(method, "terminal.send" | "terminal.type") {
-                        "it may still have been typed; check with hc read before retrying"
-                    } else {
-                        "it may be busy or stuck; hc machine ls shows its line"
-                    },
+                    in_doubt.unwrap_or("it may be busy or stuck; hc machine ls shows its line"),
                 )
             })?,
-            err = crate::server::send_cancelled(), if matches!(method, "terminal.send" | "terminal.type") => {
-                if method == "terminal.type" {
-                    return Err(RpcError::new(
-                        "unavailable",
-                        format!("cancelled after forwarding to {machine}"),
-                        "it may still have been typed; check with hc read before retrying",
-                    ));
-                }
-                return Err(err);
+            _ = crate::server::send_cancelled(), if cancellable => {
+                return Err(RpcError::new(
+                    "unavailable",
+                    format!("cancelled after forwarding to {machine}"),
+                    in_doubt.unwrap_or_default(),
+                ));
             }
         };
         let reply = reply.map_err(|_| lost())?;
@@ -322,10 +320,14 @@ async fn supervise(core: Arc<Core>, id: String) {
                 // It may have been updated since it was added.
                 if let Some(v) = d.hello["version"].as_str().filter(|v| *v != m.version) {
                     let mut st = core.lock();
-                    if let Some(saved) = st.machines.iter_mut().find(|x| x.id == id) {
+                    let mut machines = st.machines.clone();
+                    if let Some(saved) = machines.iter_mut().find(|x| x.id == id) {
                         saved.version = v.into();
                     }
-                    crate::machines::save(&core.paths.state, &st.machines);
+                    // Not saved: the next line tries again.
+                    if let Err(e) = crate::machines::replace(&core.paths.state, &mut st.machines, machines) {
+                        let _ = writeln!(io::stderr(), "core: version of {}: {}", m.name, e.message);
+                    }
                 }
                 hold(&core, &m, d).await;
                 // Dial again at once: most drops are a restart there. Calls meanwhile
@@ -373,14 +375,13 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     {
         let mut st = core.lock();
         st.lines.insert(m.id.clone(), LineState::Connected(line.clone()));
-        for message in st.machine_outbox.remove(&m.id).unwrap_or_default() {
-            line.message(&message);
-        }
     }
     core.changed.notify_waiters();
     tokio::spawn(reattach(core.clone(), m.clone(), line.clone()));
     let refresh = refresh_status(core, m, &line);
     tokio::pin!(refresh);
+    let orphans = report_orphans(core, m, &line);
+    tokio::pin!(orphans);
     // Everything that happens there, to keep its mirror here and tell subscribers.
     let id = line.next.fetch_add(1, Ordering::Relaxed);
     lock(&line.mirror).0 = id;
@@ -406,6 +407,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     loop {
         let (channel, kind, payload) = tokio::select! {
             () = &mut refresh => break,
+            () = &mut orphans => break,
             frame = wire::read_frame(&mut stdout) => match frame {
                 Ok(Some(frame)) => frame,
                 _ => break,
@@ -782,14 +784,48 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
 }
 
 /// A parent here finished: machines it started work on end its children that
-/// asked to die with it (once the line is back, if it is down).
-pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
-    let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone()).unwrap_or_default();
-    let message = json!({"jsonrpc": "2.0", "method": "$/orphaned", "params": {"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent))}});
-    for id in afar {
-        match st.lines.get(&id) {
-            Some(LineState::Connected(line)) => line.message(&message),
-            _ => st.machine_outbox.entry(id).or_default().push(message.clone()),
+/// asked to die with it. Saved with the registry until each has answered.
+pub fn orphaned_afar(st: &mut State, parent: u32) {
+    for id in st.reg.terminals.get(&parent).map(|t| t.afar.clone()).unwrap_or_default() {
+        st.reg.orphaned_afar.entry(id).or_default().insert(parent);
+    }
+}
+
+/// Tells the machine on this line about each parent here that finished, all
+/// at once and then as it happens, each until it answers.
+async fn report_orphans(core: &Arc<Core>, m: &Machine, line: &Arc<Line>) {
+    let deadline = deadline_for(core, "$/orphaned", &Value::Null);
+    let mut asked = std::collections::BTreeSet::new();
+    let mut asks = tokio::task::JoinSet::new();
+    loop {
+        let changed = core.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let pending = core.lock().reg.orphaned_afar.get(&m.id).cloned().unwrap_or_default();
+        for parent in pending.into_iter().filter(|parent| asked.insert(*parent)) {
+            let params = json!({"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent))});
+            let (name, line) = (m.name.clone(), line.clone());
+            asks.spawn(async move {
+                // No answer: it may not have heard.
+                while let Err(e) = line.call(&name, "$/orphaned", params.clone(), deadline).await
+                    && e.kind == "unavailable"
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                parent
+            });
+        }
+        tokio::select! {
+            () = changed => {}
+            Some(Ok(parent)) = asks.join_next() => {
+                asked.remove(&parent);
+                let mut st = core.lock();
+                if let Some(parents) = st.reg.orphaned_afar.get_mut(&m.id) {
+                    parents.remove(&parent);
+                }
+                st.reg.orphaned_afar.retain(|_, parents| !parents.is_empty());
+                core.save(&st);
+            }
         }
     }
 }
@@ -989,78 +1025,12 @@ fn deadline_for(core: &Core, method: &str, params: &Value) -> Duration {
         + if waits { Duration::from_secs_f64(wait.clamp(0.0, 86_400.0)) } else { Duration::ZERO }
 }
 
-fn waits(method: &str, params: &Value) -> bool {
-    method == "terminal.wait" || (params["wait"] == true && matches!(method, "terminal.run" | "terminal.send"))
-}
-
-fn line_lost(e: &RpcError) -> bool {
-    e.message.starts_with("lost the line")
-}
-
-/// A wait there outlives a dropped line: once the line is back it waits
-/// again, until its own deadline. A run is found again by a label it was
-/// started with; its output is read once it is done.
-async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Value) -> Result<Value, RpcError> {
-    let deadline = tokio::time::Instant::now() + deadline_for(core, method, &params);
-    let mark = (method == "terminal.run").then(crate::platform::random_hex);
-    if let Some(mark) = &mark {
-        params["labels"]["hc.run"] = mark.clone().into();
-    }
-    let first = match forward_once(core, m, method, params.clone()).await {
-        Err(e) if line_lost(&e) && method != "terminal.send" => e,
-        done => return done,
-    };
-    let caller = params["caller"].clone();
-    let mut target = params["terminal"].as_str().map(String::from);
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(first);
-        }
-        dialed(core, &m.id).await;
-        if line(core, m).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            continue;
-        }
-        if target.is_none()
-            && let Some(mark) = &mark
-        {
-            let found = forward_once(core, m, "terminal.list", json!({"all": true, "labels": {"hc.run": mark}})).await;
-            target = found.ok().and_then(|r| r["terminals"][0]["address"].as_str().map(String::from));
-            if target.is_none() {
-                return Err(first); // it never started there
-            }
-        }
-        let Some(terminal) = target.clone() else { return Err(first) };
-        let local = terminal.split_once('/').map_or(terminal.as_str(), |(_, t)| t).to_string();
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64();
-        let wait = json!({"terminal": local, "timeout": left, "caller": caller});
-        let r = match forward_once(core, m, "terminal.wait", wait).await {
-            Err(e) if line_lost(&e) => continue,
-            other => other?,
-        };
-        return Ok(match method {
-            "terminal.run" => {
-                let mut record = forward_once(core, m, "terminal.get", json!({"terminal": local})).await?;
-                let read = json!({"terminal": local, "lines": crate::api::FINISHED_LINES});
-                let text =
-                    forward_once(core, m, "terminal.read", read).await.map(|r| r["text"].clone()).unwrap_or_default();
-                let id = crate::terminals::parse_id(&local).unwrap_or_default();
-                record["wait"] = r;
-                record["output"] = crate::api::tail(text.as_str().unwrap_or_default().to_string(), id).into();
-                record
-            }
-            "terminal.send" => json!({"status": r["status"], "turn": r["turn"], "wait": r}),
-            _ => r,
-        });
-    }
-}
-
 pub async fn forward(core: &Core, m: &Machine, method: &str, params: Value) -> Result<Value, RpcError> {
     if method == "terminal.put" {
         return put::forward(core, m, params).await;
     }
     match waits(method, &params) {
-        true => forward_waiting(core, m, method, params).await,
+        true => forward_waiting(core, m, method, params, &AtomicBool::new(false)).await,
         false => forward_once(core, m, method, params).await,
     }
 }
@@ -1097,20 +1067,16 @@ pub fn localize(core: &Core, name: &str, aliases: &[&str], v: Value) -> Value {
     localize_in(core, &core.lock(), name, aliases, v)
 }
 
+/// Maps the address fields of a reply, an event or a record, where the API has
+/// them: anything else (labels, titles, other records) is the program's own.
 fn map_addresses(v: &mut Value, map: &dyn Fn(&str) -> String) {
-    match v {
-        Value::Object(o) => {
-            for (k, v) in o.iter_mut() {
-                match v {
-                    Value::String(s) if ["address", "parent", "terminal", "from", "removed"].contains(&k.as_str()) => {
-                        *s = map(s)
-                    }
-                    _ => map_addresses(v, map),
-                }
-            }
+    for (k, v) in v.as_object_mut().into_iter().flatten() {
+        match (k.as_str(), v) {
+            ("address" | "parent" | "terminal" | "from" | "removed", Value::String(s)) => *s = map(s),
+            ("terminal" | "wait" | "data" | "record", v) => map_addresses(v, map),
+            ("terminals" | "children", Value::Array(a)) => a.iter_mut().for_each(|v| map_addresses(v, map)),
+            _ => {}
         }
-        Value::Array(a) => a.iter_mut().for_each(|v| map_addresses(v, map)),
-        _ => {}
     }
 }
 

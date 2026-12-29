@@ -3,7 +3,9 @@
 
 use crate::api::{Edit, FileAt, FileEditParams, FileReadParams, FileReadResult, FileResult, FileWriteParams};
 use crate::rpc::RpcError;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 
 /// Raw bytes one read gives or one write takes (inline in one message).
 pub const MAX_BYTES: usize = 8 << 20;
@@ -21,14 +23,46 @@ pub fn write(p: FileWriteParams, from_afar: bool) -> Result<FileResult, RpcError
     if bytes.len() > MAX_BYTES {
         return Err(RpcError::invalid_params(format!("at most {} MB per write", MAX_BYTES >> 20)));
     }
-    let path = resolve(&p.at, from_afar);
-    swap_in(&path, &bytes)
+    let path = through_links(&resolve(&p.at, from_afar))?;
+    let dir = path.parent().ok_or_else(|| RpcError::invalid_params("a file, not a folder"))?;
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let _turn = Turn::take(&path);
+    swap_in(&path, dir, &bytes)
 }
 
 pub fn edit(p: FileEditParams, from_afar: bool) -> Result<FileResult, RpcError> {
-    let path = resolve(&p.at, from_afar);
+    let path = through_links(&resolve(&p.at, from_afar))?;
+    let dir = path.parent().ok_or_else(|| RpcError::invalid_params("a file, not a folder"))?;
+    let _turn = Turn::take(&path);
     let edited = apply(&text_of(&path)?, &p.edits)?;
-    swap_in(&path, edited.as_bytes())
+    swap_in(&path, dir, edited.as_bytes())
+}
+
+/// The files being changed now, and the word that one is done.
+static CHANGING: (Mutex<BTreeSet<PathBuf>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// Changes of one file take turns, an edit's from its read on: none replaces
+/// what it never saw. A slow disk holds up only its own files.
+struct Turn(PathBuf);
+
+impl Turn {
+    /// Waits for `path` (its last part no symlink), however it is spelled.
+    fn take(path: &Path) -> Turn {
+        let in_folder = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+        let file = path.canonicalize().ok().or_else(in_folder).unwrap_or_else(|| path.into());
+        let changing = CHANGING.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changing =
+            CHANGING.1.wait_while(changing, |files| files.contains(&file)).unwrap_or_else(|p| p.into_inner());
+        changing.insert(file.clone());
+        Turn(file)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        CHANGING.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+        CHANGING.1.notify_all();
+    }
 }
 
 /// Relative paths start at `cwd`, as exec's programs do.
@@ -140,26 +174,24 @@ fn found(text: &str, old: &str) -> (usize, usize) {
 }
 
 /// The file a write lands in: through symlinks, even to a target not there yet.
-fn through_links(path: &Path) -> PathBuf {
-    let mut path = path.to_path_buf();
-    for _ in 0..40 {
+/// Too many of them is the system's error: the last one must not be replaced.
+fn through_links(given: &Path) -> Result<PathBuf, RpcError> {
+    let mut path = given.to_path_buf();
+    for _ in 0..=40 {
         match std::fs::read_link(&path) {
             Ok(to) => path = path.parent().map_or(to.clone(), |dir| dir.join(&to)),
-            Err(_) => break,
+            Err(_) => return Ok(path),
         }
     }
-    path
+    Err(io(given, std::fs::metadata(given).err().unwrap_or_else(|| std::io::Error::other("too many links"))))
 }
 
 /// Writes beside the file and renames it in: a reader sees old or new, never
-/// half. Through a symlink to its target; an existing file keeps its mode.
-fn swap_in(path: &Path, bytes: &[u8]) -> Result<FileResult, RpcError> {
-    let path = through_links(path);
-    let dir = path.parent().ok_or_else(|| RpcError::invalid_params("a file, not a folder"))?;
-    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+/// half. An existing file keeps its mode.
+fn swap_in(path: &Path, dir: &Path, bytes: &[u8]) -> Result<FileResult, RpcError> {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.hc", crate::platform::random_hex()));
-    let mode = std::fs::metadata(&path).ok().map(|m| m.permissions());
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions());
     let mut new = std::fs::OpenOptions::new();
     new.write(true).create_new(true);
     // Others never see the new content before it has the old file's mode.
@@ -171,10 +203,10 @@ fn swap_in(path: &Path, bytes: &[u8]) -> Result<FileResult, RpcError> {
         .open(&tmp)
         .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
         .and_then(|()| mode.map_or(Ok(()), |m| std::fs::set_permissions(&tmp, m)))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+        .and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(io(&path, e));
+        return Err(io(path, e));
     }
     Ok(FileResult { path: path.display().to_string(), bytes: bytes.len() })
 }

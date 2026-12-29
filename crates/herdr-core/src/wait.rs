@@ -42,6 +42,12 @@ pub struct WaitResult {
     /// null when a person sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The connection to a machine dropped or was away during the wait: the text
+    /// (with `output`) or a child's news (with `children` any) may have come unseen,
+    /// or a machine gave no answer for the children there (`children`), so read
+    /// before deciding. Absent means false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
 }
 
 /// Whether a status change from `prev` to `new` ends the wait.
@@ -135,6 +141,7 @@ impl Core {
             signal: t.and_then(|t| t.signal),
             children: Vec::new(),
             from: None,
+            uncertain: false,
         }
     }
 

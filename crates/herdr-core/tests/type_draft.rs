@@ -203,3 +203,35 @@ fn a_cancelled_type_before_typing_types_nothing_and_leaves_no_hold() {
     s.json(&["type", &t, "ok"]);
     wait_until("later type succeeds", || received(&s, &t) == "1b 5b 41 6f 6b");
 }
+
+#[test]
+fn a_typed_draft_stays_held_after_a_core_crash_until_it_ends_as_usual() {
+    let s = session();
+    let crash = || {
+        let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+        unsafe { libc::kill(core as i32, libc::SIGKILL) };
+        wait_until("the core is gone", || !pid_alive(core));
+    };
+    let t = program(&s, "");
+    s.json(&["type", &t, "a"]);
+    crash();
+    for args in [["keys", &t, "enter"].as_slice(), &["send", "--no-draft-wait", &t, "x"]] {
+        let (code, err) = s.err(args);
+        assert_eq!((code, err["error"]["kind"].as_str()), (12, Some("draft_held")), "{args:?}: {err}");
+    }
+    assert_eq!(received(&s, &t), "61");
+    // Each normal end holds for the next crash too: the hold does not come back.
+    let mut person = Viewer::attach(&s, &t, 80, 24, json!({}));
+    person.typed(b"\r");
+    wait_until("the person's Enter", || received(&s, &t) == "61 0d");
+    drop(person);
+    s.json(&["server", "status"]);
+    std::thread::sleep(Duration::from_millis(300)); // its save is on the way
+    crash();
+    s.json(&["keys", &t, "enter"]);
+    s.json(&["type", &t, "b"]);
+    assert_eq!(s.json(&["type", "--release", &t])["released"], true);
+    crash();
+    s.json(&["send", "--no-draft-wait", &t, "c"]);
+    wait_until("the message", || received(&s, &t) == "61 0d 0d 62 63 0d");
+}

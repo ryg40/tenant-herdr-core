@@ -109,6 +109,15 @@ pub struct HeldTerminal {
     pub saved_offset: u64,
 }
 
+impl HeldTerminal {
+    /// Whether output after the handover snapshot fell out of the holder's buffer before this `TAIL` of
+    /// `tail` bytes. An older holder sends no offsets, and only what came after the snapshot: from a full
+    /// buffer, some may be gone.
+    pub fn lost_output(&self, tail: usize) -> bool {
+        self.raw_offset > self.saved_offset || (self.saved_offset == 0 && tail >= crate::holder::TAIL_BYTES)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Foreground {
     /// -1 when there is none or the terminal is gone.

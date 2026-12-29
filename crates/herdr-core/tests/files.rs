@@ -96,3 +96,60 @@ fn a_write_swaps_the_file_in_whole_and_keeps_what_it_was() {
     let big = s.hc_input(&["--json", "file", "write", "--cwd", &cwd, "big"], &vec![b'x'; (8 << 20) + 1]);
     assert!(String::from_utf8_lossy(&big.stderr).contains("invalid_params"), "8 MB at most");
 }
+
+#[test]
+fn changes_of_one_file_at_the_same_time_all_survive() {
+    let s = Session::new();
+    s.json(&["server", "status"]);
+    let dir = s.root.join("w");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink("f", dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("w", s.root.join("other")).unwrap();
+    let file = dir.join("f");
+    // Big, so a call is still busy with it when the others come.
+    let filler = "x".repeat(1 << 20);
+    let spellings = ["w/f", "w/link", "w/sub/../f", "other/f"].map(|p| s.root.join(p).display().to_string());
+    let call = |method: &str, params: serde_json::Value| {
+        let r = s.connect().call(1, method, params);
+        assert!(r.get("result").is_some(), "{method}: {}", r["error"]);
+    };
+    let edit = |path: &str, old: &str, new: &str| {
+        call("file.edit", serde_json::json!({"path": path, "edits": [{"old": old, "new": new}]}));
+    };
+
+    std::fs::write(&file, format!("<0><1><2><3>{filler}")).unwrap();
+    std::thread::scope(|t| {
+        for (i, path) in spellings.iter().enumerate() {
+            let edit = &edit;
+            t.spawn(move || edit(path, &format!("<{i}>"), &format!("[{i}]")));
+        }
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap()[..12], *"[0][1][2][3]");
+
+    // A write is not undone by an edit that began before it.
+    for round in 0..5 {
+        std::fs::write(&file, format!("old [0] {filler}")).unwrap();
+        std::thread::scope(|t| {
+            t.spawn(|| edit(&spellings[1], "[0]", "<0>"));
+            std::thread::sleep(std::time::Duration::from_millis(5 * round));
+            call("file.write", serde_json::json!({"path": spellings[3], "data": "bmV3IFswXQ=="})); // new [0]
+        });
+        let now = std::fs::read_to_string(&file).unwrap();
+        assert!(now.starts_with("new"), "the write is lost: {}", &now[..7]);
+    }
+}
+
+#[test]
+fn a_file_behind_too_many_links_is_left_alone_and_so_are_the_links() {
+    let s = Session::new();
+    std::fs::write(s.root.join("l0"), "one").unwrap();
+    for i in 1..=41 {
+        std::os::unix::fs::symlink(format!("l{}", i - 1), s.root.join(format!("l{i}"))).unwrap();
+    }
+    let last = s.root.join("l41").display().to_string();
+    assert_eq!(s.err(&["--json", "file", "edit", &last, "--old", "one", "--new", "two"]).1["error"]["kind"], "io");
+    let write = s.hc_input(&["--json", "file", "write", &last], b"two");
+    assert!(String::from_utf8_lossy(&write.stderr).contains("\"io\""), "{write:?}");
+    let links = (1..=41).all(|i| s.root.join(format!("l{i}")).is_symlink());
+    assert!(links && std::fs::read_to_string(s.root.join("l0")).unwrap() == "one");
+}

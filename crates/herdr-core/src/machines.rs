@@ -5,7 +5,6 @@ use crate::rpc::RpcError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -98,11 +97,13 @@ pub fn unknown(machines: &[Machine], name: &str) -> crate::rpc::RpcError {
     crate::rpc::RpcError::new("machine_unknown", format!("unknown machine {name:?}"), hint)
 }
 
-pub fn save(state: &Path, machines: &[Machine]) {
-    let bytes = serde_json::to_vec_pretty(machines).expect("machines serialize");
-    if let Err(e) = crate::paths::write_atomic(&state.join("machines.json"), &bytes) {
-        let _ = writeln!(io::stderr(), "core: cannot save machines: {e}");
-    }
+/// Saves the list, then makes it `current`: one that can't be saved changes nothing.
+pub fn replace(state: &Path, current: &mut Vec<Machine>, new: Vec<Machine>) -> Result<(), RpcError> {
+    let bytes = serde_json::to_vec_pretty(&new).expect("machines serialize");
+    crate::paths::write_atomic(&state.join("machines.json"), &bytes)
+        .map_err(|e| RpcError::internal(format!("cannot save machines, nothing changed: {e}")))?;
+    *current = new;
+    Ok(())
 }
 
 /// `can@rohan:2222`, as people write a port, in the form ssh takes it

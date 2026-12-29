@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod adoption;
+mod hold;
+
 #[tokio::test(start_paused = true)]
 async fn expiring_an_ended_terminals_image_wait_does_not_recreate_its_gate() {
     let (core, root) = test_core();
@@ -937,20 +940,20 @@ async fn terminal_type_succeeds_even_when_registry_flush_times_out() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (mut core, root) = test_core();
     core.flush_saved().await.unwrap();
-    let (release, blocked) = mpsc::channel();
-    let done = Arc::new(AtomicBool::new(false));
-    let writer_done = done.clone();
-    let mut first = true;
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let (release, blocked) = mpsc::channel::<()>();
+    let (stalled, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (writer_stalled, writer_done) = (stalled.clone(), done.clone());
     Arc::get_mut(&mut core).unwrap().registry_writer = RegistryWriter::start(move |_| {
-        if first {
-            first = false;
+        // The save after the text went out stalls: the news it saw. The one before it is the hold.
+        if frames.try_iter().any(|frame| frame[0] == proto::INPUT) {
+            writer_stalled.store(true, Ordering::SeqCst);
             let _ = blocked.recv();
             writer_done.store(true, Ordering::SeqCst);
         }
         Ok(())
     })
     .unwrap();
-    let (writer, _frames) = mpsc::channel();
     let (bye, _) = mpsc::channel();
     let id = {
         let mut st = core.lock();
@@ -972,19 +975,145 @@ async fn terminal_type_succeeds_even_when_registry_flush_times_out() {
         st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
         id
     };
-    tokio::time::pause();
     let start = tokio::time::Instant::now();
-    let call = crate::api::Call { core: &core, conn: None, plain: None };
-    let typed = crate::api::dispatch(
-        &call,
-        "terminal.type",
-        json!({"terminal": crate::terminals::address(id), "text": "hi", "caller": "p"}),
-    )
-    .await;
+    let typing = core.clone();
+    let typed = tokio::spawn(async move {
+        let call = crate::api::Call { core: &typing, conn: None, plain: None };
+        let params = json!({"terminal": crate::terminals::address(id), "text": "hi", "caller": "p"});
+        crate::api::dispatch(&call, "terminal.type", params).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !stalled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("no save follows the text");
+    tokio::time::pause(); // the real wait for the hold is over: only the stalled flush is left
+    let typed = typed.await.unwrap();
     assert!(!done.load(Ordering::SeqCst), "flush returned before the blocked write finished");
     assert!(start.elapsed() >= Duration::from_secs(10), "registry flush did not hit its 10 s timeout");
     let _ = release.send(());
     typed.expect("flush timeout after typing must not fail terminal.type");
     drop(core);
     remove_root(&root);
+}
+
+#[tokio::test]
+async fn input_that_reaches_no_linked_program_is_an_error() {
+    let AtTerminal { core, root, id, .. } = person_at_terminal();
+    core.lock().holders.clear();
+    let errors = [
+        core.send(id, "abc", false, Default::default(), false).await.err(),
+        core.send_first_task(id, "abc").await.err(),
+        core.keys(id, &["up".into()], Default::default()).await.err(),
+        core.interrupt(id, Duration::ZERO).await.err(),
+    ];
+    let task = core.lock().reg.terminals[&id].first_task_turn;
+    drop(core);
+    remove_root(&root);
+    let kinds: Vec<String> = errors.into_iter().map(|e| e.map_or("no error".into(), |e| e.kind)).collect();
+    assert_eq!(kinds, ["unavailable"; 4]);
+    assert_eq!(task, None, "no task went in to wait for");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_cut_off_before_its_enter_says_that_a_part_went_in() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    for ended in [false, true] {
+        let AtTerminal { core, root, id, frames, .. } = person_at_terminal();
+        let error = {
+            let sending = core.send_first_task(id, "abc");
+            tokio::pin!(sending);
+            poll_fn(|cx| {
+                assert!(sending.as_mut().poll(cx).is_pending(), "the paste must pause before submit");
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"abc"));
+            if ended {
+                core.finish(&mut core.lock(), id, Exit { code: Some(0), signal: None });
+            } else {
+                core.lock().holders.clear();
+            }
+            sending.await.err().expect("Enter never went in")
+        };
+        let task = core.lock().reg.terminals[&id].first_task_turn;
+        drop(core);
+        remove_root(&root);
+        assert_eq!(error.kind, if ended { "finished" } else { "unavailable" });
+        assert!(!error.hint.contains("nothing was typed"), "{}: {}", error.message, error.hint);
+        assert_eq!(task, None, "a task that was not submitted has no turn to wait for");
+    }
+}
+
+#[tokio::test]
+async fn news_stays_news_while_its_parent_cannot_be_reached() {
+    let AtTerminal { core, root, id: parent, .. } = person_at_terminal();
+    let jobs = core.jobs_rx.lock().unwrap().take().unwrap();
+    let child = {
+        let mut st = core.lock();
+        st.holders.clear();
+        st.reg.terminals.get_mut(&parent).unwrap().reported = true;
+        let new = crate::terminals::NewTerminal {
+            argv: vec!["true".into()],
+            parent: Some(crate::terminals::address(parent)),
+            notify: true,
+            ..Default::default()
+        };
+        let child = st.reg.create(new, now_ms()).unwrap();
+        core.finish(&mut st, child, Exit { code: Some(1), signal: None });
+        child
+    };
+    let delivery = tokio::spawn(core.clone().run_jobs(jobs));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let noted = core.lock().reg.terminals[&child].noted;
+    // Linked again, the same delivery types it.
+    let (writer, frames) = mpsc::channel();
+    let (bye, _) = mpsc::channel();
+    core.lock().holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
+    let told = |st: &State| st.reg.terminals[&child].noted > 0;
+    let arrived = core.wait_for(Duration::from_secs(10), told).await;
+    let typed: Vec<u8> = frames.try_iter().filter(|frame| frame[0] == proto::INPUT).flatten().collect();
+    delivery.abort();
+    core.lock().reg.terminals.get_mut(&parent).unwrap().state = "finished".into(); // ends the delivery
+    core.changed.notify_waiters();
+    drop(core);
+    remove_root(&root);
+    assert_eq!(noted, 0, "marked as told, but no note was typed");
+    let typed = String::from_utf8_lossy(&typed);
+    assert!(arrived && typed.contains("exited (exit 1)"), "no note once it can be reached: {typed:?}");
+}
+
+#[tokio::test]
+async fn a_full_screen_read_that_cannot_scroll_is_not_complete() {
+    let AtTerminal { core, root, id, .. } = person_at_terminal();
+    {
+        let mut st = core.lock();
+        st.screens.get_mut(&id).unwrap().write(b"\x1b[?1049h\x1b[?1000h\x1b[?1006htop\r\nbottom");
+        st.holders.clear();
+    }
+    let complete = core.stitch(id, 50).await.map(|(_, complete, _)| complete);
+    drop(core);
+    remove_root(&root);
+    assert_ne!(complete, Some(true), "nothing was scrolled");
+}
+
+#[tokio::test]
+async fn typed_text_goes_out_only_after_its_hold_is_saved() {
+    let AtTerminal { mut core, root, id, frames, .. } = person_at_terminal();
+    core.flush_saved().await.unwrap();
+    Arc::get_mut(&mut core).unwrap().registry_writer =
+        RegistryWriter::start(|_| Err(io::Error::other("disk failed"))).unwrap();
+    let error = core.type_text(id, "abc", false, Default::default()).await.err();
+    let held = core.lock().gates.get(&id).is_some_and(crate::input::Gate::has_staged);
+    let left = core.lock().gates.get(&id).and_then(crate::input::Gate::saved_hold);
+    let typed = frames.try_iter().any(|frame| frame[0] == proto::INPUT);
+    drop(core);
+    remove_root(&root);
+    assert_eq!(left, None, "a later save would hold an input that got no text");
+    assert_eq!(error.map(|e| e.kind), Some("unavailable".into()));
+    assert!(!typed && !held, "typed {typed}, held {held}: a crash would release this text");
 }

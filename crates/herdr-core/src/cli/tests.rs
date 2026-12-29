@@ -122,6 +122,12 @@ fn a_wait_prints_what_happened() {
     assert!(describe_wait(&all).starts_with("t1 exited"));
     let none = json!({"terminal": "t0", "reason": "children", "children": []});
     assert_eq!(describe_wait(&none), "no children are working");
+    let hidden = json!({"terminal": "t0", "reason": "children", "children": [], "uncertain": true});
+    let hidden = describe_wait(&hidden);
+    assert!(
+        hidden.contains("may") || hidden.contains("might"),
+        "one may work on the machine that was away: {hidden:?}"
+    );
     let message = json!({"terminal": "t0", "reason": "message", "from": "t2", "children": []});
     assert!(describe_wait(&message).contains("t2"), "{}", describe_wait(&message));
     let mut interrupted = one("message");

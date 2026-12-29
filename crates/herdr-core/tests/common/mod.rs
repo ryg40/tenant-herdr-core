@@ -349,6 +349,24 @@ pub fn wait_until_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> boo
     }
 }
 
+/// `hc <args>` on its own thread; its JSON result.
+pub fn in_background(s: &Session, caller: &str, args: &[&str]) -> std::thread::JoinHandle<Value> {
+    let mut cmd = s.cmd();
+    cmd.env("HC_TERMINAL_ID", caller).arg("--json").args(args);
+    std::thread::spawn(move || {
+        let out = cmd.output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    })
+}
+
+/// Restarts the core of `s` and sees that another one answers.
+pub fn restart(s: &Session) {
+    let pid = || s.json(&["server", "status"])["pid"].clone();
+    let old = pid();
+    s.json(&["server", "restart"]);
+    assert_ne!(pid(), old, "the core did not restart");
+}
+
 pub fn pid_alive(pid: i64) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }

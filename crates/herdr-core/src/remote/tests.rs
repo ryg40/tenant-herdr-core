@@ -166,38 +166,44 @@ async fn guarded_keys_to_a_machine_whose_core_lacks_it_needs_an_update_and_sends
 }
 
 #[tokio::test]
-async fn cancelling_a_forwarded_type_reports_an_uncertain_outcome() {
-    let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({"features": [crate::input::TYPE_FEATURE]}));
+async fn cancelling_a_forwarded_type_or_send_reports_an_uncertain_outcome() {
+    let text = json!({"terminal": "t1", "text": "hi"});
+    let release = json!({"terminal": "t1", "release": true});
+    let mut hints = Vec::new();
+    for (method, params) in [("terminal.type", text.clone()), ("terminal.send", text), ("terminal.type", release)] {
+        let (frames, mut rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({"features": [crate::input::TYPE_FEATURE]}));
 
-    // Cancelled before the request goes out: local cancelled refusal and nothing sent.
-    let pre = Arc::new(AtomicBool::new(true));
-    let err = crate::server::SEND_CANCELLED
-        .scope(
-            pre,
-            line.call("away", "terminal.type", json!({"terminal": "t1", "text": "no"}), Duration::from_secs(30)),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind, "cancelled");
-    assert!(rx.try_recv().is_err(), "pre-forward cancel must not send a request");
+        // Cancelled before the request goes out: local cancelled refusal and nothing sent.
+        let pre = Arc::new(AtomicBool::new(true));
+        let err = crate::server::SEND_CANCELLED
+            .scope(pre, line.call("away", method, params.clone(), Duration::from_secs(30)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "cancelled");
+        assert!(rx.try_recv().is_err(), "pre-forward cancel must not send a request");
 
-    // Cancelled after forwarding: uncertain outcome (unavailable) and best-effort $/cancelRequest.
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let flag = cancelled.clone();
-    let call = tokio::spawn(crate::server::SEND_CANCELLED.scope(cancelled, async move {
-        line.call("away", "terminal.type", json!({"terminal": "t1", "text": "hi"}), Duration::from_secs(30)).await
-    }));
-    let sent = rx.recv().await.expect("request forwarded");
-    let req: Value = serde_json::from_slice(&sent[wire::HEADER..]).unwrap();
-    assert_eq!(req["method"], "terminal.type");
-    flag.store(true, Ordering::Relaxed);
-    let err = call.await.unwrap().unwrap_err();
-    assert_eq!(err.kind, "unavailable");
-    let cancel = rx.recv().await.expect("cancel notification sent");
-    let note: Value = serde_json::from_slice(&cancel[wire::HEADER..]).unwrap();
-    assert_eq!(note["method"], "$/cancelRequest");
-    assert_eq!(note["params"]["id"], req["id"]);
+        // Cancelled after forwarding: uncertain outcome (unavailable) and best-effort $/cancelRequest.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let call = tokio::spawn(
+            crate::server::SEND_CANCELLED
+                .scope(cancelled, async move { line.call("away", method, params, Duration::from_secs(30)).await }),
+        );
+        let sent = rx.recv().await.expect("request forwarded");
+        let req: Value = serde_json::from_slice(&sent[wire::HEADER..]).unwrap();
+        assert_eq!(req["method"], method);
+        flag.store(true, Ordering::Relaxed);
+        let err = call.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, "unavailable");
+        assert!(err.hint.contains("may"), "it may have happened there: {}", err.hint);
+        let cancel = rx.recv().await.expect("cancel notification sent");
+        let note: Value = serde_json::from_slice(&cancel[wire::HEADER..]).unwrap();
+        assert_eq!(note["method"], "$/cancelRequest");
+        assert_eq!(note["params"]["id"], req["id"]);
+        hints.push(err.hint);
+    }
+    assert_ne!(hints[2], hints[0], "a release types nothing, so its hint is not the one of typing");
 }
 
 #[test]

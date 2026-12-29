@@ -1,11 +1,29 @@
 //! Ordered registry persistence, without disk IO on the core state lock.
+use super::State;
+use crate::input::Staged;
 use crate::paths::write_atomic;
+use crate::terminals::Registry;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::watch;
+
+/// The registry as written, with the holds of `terminal.type`: they must outlive a crash.
+pub(super) fn registry(st: &State) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Saved<'a> {
+        #[serde(flatten)]
+        reg: &'a Registry,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        holds: BTreeMap<u32, Staged>,
+    }
+    let mut holds = st.reg.holds.clone(); // read at start, their holder not adopted yet
+    holds.extend(st.gates.iter().filter_map(|(id, gate)| Some((*id, gate.saved_hold()?))));
+    serde_json::to_vec(&Saved { reg: &st.reg, holds }).expect("registry serializes")
+}
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);

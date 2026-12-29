@@ -1,5 +1,25 @@
 # herdr-core changelog
 
+## [0.1.24] - 2026-12-29
+
+This fork goes from 0.1.22 to 0.1.24, because upstream used 0.1.23 for a different build. That build does not have the changes below, and this one does not have the changes of upstream 0.1.23.
+
+### New
+- **`hc wait` can say that its answer is uncertain.** The result has `uncertain: true`, and the text output says to read first, when a gap in the connection to another machine may have hidden the answer, or when a machine gave no answer to a wait for children. It is no sign of each dropped connection. With `--children any`, the answer can then list no child while children still work.
+- `hc type` saves its hold before the text goes out. A crash of the core then keeps the hold while the program still runs. If the hold cannot be saved, nothing is typed.
+
+### Fixed
+- **`hc send`, `hc type`, `hc keys` and `hc interrupt` report success only when all input was queued for the running program.** Before, they could report success for lost input. The error now says what hc knows: nothing went in, only a part, or perhaps all of it.
+- When the core restarts or the connection drops during `hc run`, `send`, `type`, `keys` or `interrupt`, the error says what to check before you try again. Before, it could tell you to simply run the command again.
+- When a program cancels a `terminal.send` request after hc forwarded the text to another machine, the answer is `unavailable` instead of `cancelled`, because the text may still arrive. If you interrupt `hc send` yourself, look at the terminal before you try again.
+- Changes of the same file with `hc file edit` and `hc file write` take turns within one core. Two hc sessions, or other programs, can still overwrite each other. A file behind too many symbolic links gives an error and is not replaced.
+- `hc machine add`, `rename` and `rm` fail and leave the machine list as it was when the new list cannot be saved.
+- After a dropped connection, `hc wait` on another machine continues with the same `--output` or `--children` condition, until its own timeout. Text printed during the gap is not seen.
+- When a parent terminal finishes, the core tells each machine on which it started programs, once that machine is connected and until it answers, also after a restart of the core. One case is not repaired yet: when two machines have each added the other with `hc machine add`, the other machine refuses the message, and the children there keep running.
+- A label on another machine with a name such as `parent` or `terminal` keeps its value. Before, hc could rewrite it as a terminal address.
+- When a program prints more than 1 MiB during a restart or update of the core and output may be lost, `hc --json get <terminal>` has `"screen": "inexact"`, and reads of what hc kept are marked incomplete.
+- When the first message of a template launch fails, `hc wait --children` no longer counts that message as a task that is still to be done.
+
 ## [0.1.22] - 2026-11-22
 
 ### New

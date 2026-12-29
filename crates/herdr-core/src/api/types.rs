@@ -84,7 +84,7 @@ pub enum HoldReason {
     /// The quiet pause after a person's last key.
     Quiet,
     /// A person's unsent draft: the time past the quiet pause, at most `draft_wait` after their last key. Or
-    /// text `hc type` typed that nobody sent or released yet: at most `draft_wait` after the send came.
+    /// a hold of `hc type` that is still active: at most `draft_wait` after the send came.
     Draft,
     /// The short gap after a person's Enter or clear (at most 200 ms).
     Gap,

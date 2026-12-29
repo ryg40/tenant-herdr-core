@@ -192,9 +192,8 @@ impl Core {
             t.last_cwd = Some(f.cwd.clone());
         }
         t.foreground = now.clone();
-        if let Some(gate) = st.gates.get_mut(&id) {
-            gate.forget_stale(t); // its shell back in front: the program that held a typed draft has ended
-        }
+        // Its shell back in front: the program that held a typed draft has ended.
+        let released = st.gates.get_mut(&id).is_some_and(|gate| gate.forget_stale(t));
         let change = (at_shell(t) && (t.status.is_some() || !t.records.is_empty())).then(|| {
             t.first_task_turn = None;
             crate::status::reset(t)
@@ -207,6 +206,9 @@ impl Core {
         }
         if foreground_changed {
             self.emit(st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
+        }
+        if released {
+            self.save(st); // at once: a crash must not bring that hold back
         }
     }
 }

@@ -160,6 +160,17 @@ pub(super) fn short(t: &Value) -> Value {
 }
 
 pub(super) fn describe_wait(r: &Value) -> String {
+    if r["uncertain"] == true {
+        let gap =
+            "the connection to a machine dropped or was away: what you wait for may have come unseen, so read first";
+        // No child listed says nothing about the ones on that machine.
+        if r["reason"] == "children" && r["children"].as_array().is_none_or(Vec::is_empty) {
+            return gap.into();
+        }
+        let mut seen = r.clone();
+        seen["uncertain"] = false.into();
+        return format!("{}\n{gap}", describe_wait(&seen));
+    }
     let t = r["terminal"].as_str().unwrap_or("?");
     let mut lines: Vec<String> = r["children"].as_array().into_iter().flatten().map(describe_wait).collect();
     if r["reason"] == "message" || !r["from"].is_null() {

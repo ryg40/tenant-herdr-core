@@ -1,5 +1,7 @@
 //! Input from agents: one queue per terminal, so send, keys and interrupt
 //! never interleave with each other, and never with a person typing.
+//! No hint here names the terminal by its number: a caller on another machine
+//! knows it by another address, and that number can be another terminal there.
 
 use crate::api::HoldReason;
 use crate::holder_proto as proto;
@@ -19,6 +21,24 @@ const KEY_GAP: Duration = Duration::from_millis(30);
 pub const OUTPUT_SETTLE: Duration = Duration::from_millis(800);
 /// How long after start an agent may still be setting itself up.
 const STARTUP_MS: u64 = 10_000;
+
+/// The hint when a call for a program's input got no certain answer: never one to simply send it again.
+/// None: `method` is no such call.
+pub(crate) fn in_doubt(method: &str, params: &serde_json::Value) -> Option<&'static str> {
+    match method {
+        // Types nothing. Again, it ends whatever hold is there then, also one of a later text.
+        "terminal.type" if params["release"] == true => {
+            Some("nothing was typed; the hold may have ended or not: release again, unless new text was typed since")
+        }
+        "terminal.send" | "terminal.type" | "terminal.keys" | "terminal.interrupt" => {
+            Some("it may still have been typed; check with hc read before retrying")
+        }
+        _ => None,
+    }
+}
+
+/// How often the hold of a typed text is saved again because what runs in front changed meanwhile.
+const HOLD_SAVES: usize = 5;
 /// The longest a send waits for a starting agent to settle.
 const SETTLE_MAX: Duration = Duration::from_secs(5);
 
@@ -70,19 +90,19 @@ fn refuse_blocked(t: &Terminal, force: bool) -> Result<(), RpcError> {
     Err(RpcError::new(
         "blocked",
         format!("{address} is blocked ({})", status.kind.as_deref().unwrap_or("waiting")),
-        format!("typing would answer its dialog; read its screen first (hc read {address}), or --force"),
+        "typing would answer its dialog; read its screen first with hc read, or --force",
     ))
 }
 
-/// A send, note or submitting key hit text that `terminal.type` left and nobody sent or released.
-fn draft_held(id: u32) -> RpcError {
-    let address = crate::terminals::address(id);
+/// `kind`: `draft_held` for a send, note or submitting key, `draft_present` for another `terminal.type`.
+/// The hold is saved before its text goes out, so it is no proof that the input holds text.
+fn hold_active(kind: &str, id: u32) -> RpcError {
     RpcError::new(
-        "draft_held",
-        format!("{address}'s input holds text that hc type typed, and nobody sent or released it"),
-        format!(
-            "nothing was typed; it goes in once a person presses Enter or you run hc type --release {address} (see hc read {address})"
-        ),
+        kind,
+        format!("a hold of hc type is active on {}", crate::terminals::address(id)),
+        "nothing was typed and this request does not wait; look at the terminal first with hc read: a person there \
+         sends the text with Enter, or, once the input is empty, somebody with access to that terminal ends the hold \
+         with hc type --release; then try again if still needed",
     )
 }
 
@@ -91,7 +111,21 @@ fn unreachable_terminal(id: u32) -> RpcError {
     RpcError::new(
         "unavailable",
         format!("{address} cannot be reached right now"),
-        format!("nothing was typed; check hc get {address}, then retry"),
+        "nothing was typed; check the terminal with hc get, then retry",
+    )
+}
+
+/// The first frames of an input went out, the rest did not: never "nothing was typed".
+fn cut_off(st: &State, id: u32) -> RpcError {
+    let address = crate::terminals::address(id);
+    let (kind, why) = match st.reg.terminals.get(&id).is_some_and(Terminal::is_live) {
+        true => ("unavailable", "cannot be reached any more"),
+        false => ("finished", "has finished"),
+    };
+    RpcError::new(
+        kind,
+        format!("only a part of the input went to {address}: it {why}"),
+        "check with hc read before you type anything again: a text can be there without its Enter",
     )
 }
 
@@ -146,6 +180,19 @@ async fn sleep(time: Duration, why: HoldReason, held: &mut Held) {
     held.add(why, at.elapsed());
 }
 
+/// A hold saved for text that has not gone out: forgotten, unless the text went out after all.
+/// Its drop takes the state lock: never make or drop one while that is held.
+struct Staging<'a>(&'a Core, u32);
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        if st.gates.get_mut(&self.1).is_some_and(|gate| gate.staging.take().is_some()) {
+            self.0.save(&st);
+        }
+    }
+}
+
 pub enum Interrupted {
     Stopped,
     Exited,
@@ -159,7 +206,7 @@ impl Core {
     /// `submits`: also wait for their unfinished draft, releasing immediately on send/clear.
     /// `hold` false: wait for neither, only for the short gap after their Enter or clear.
     /// `look`: read what runs in front just before the state lock, so `prepare` sees it fresh.
-    /// `held` gets the time of each wait.
+    /// `held` gets the time of each wait. `prepare` runs again when its draft had to be saved first.
     #[allow(clippy::too_many_arguments)]
     pub async fn type_in<T>(
         &self,
@@ -169,21 +216,23 @@ impl Core {
         hold: bool,
         look: bool,
         held: &mut Held,
-        prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
+        prepare: impl Fn(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
         let (quiet, draft) = if hold { (quiet, draft_timeout(&self.paths.config)) } else { Default::default() };
         let since = Instant::now();
-        // Text that `terminal.type` left holds submitting input past `draft`: then it fails, and the text stays held.
+        // A hold of `terminal.type` stops submitting input past `draft`: then it fails, and the hold stays.
         let wait = |st: &State| match st.gates.get(&id) {
             Some(g) if submits && st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && g.staged(t)) => {
                 let left = draft.saturating_sub(since.elapsed());
-                if left.is_zero() { Err(draft_held(id)) } else { Ok((left, HoldReason::Draft)) }
+                if left.is_zero() { Err(hold_active("draft_held", id)) } else { Ok((left, HoldReason::Draft)) }
             }
             Some(g) => Ok(g.hold(quiet, submits, draft)),
             None => Ok((Duration::ZERO, HoldReason::Quiet)),
         };
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
+        let mut staging = None;
+        let mut saves = 0;
         let _send_turn = if submits { Some(queued(&sends, held).await) } else { None };
         let (out, steps, _turn) = 'waiting: loop {
             if submits {
@@ -203,7 +252,7 @@ impl Core {
                 if look {
                     crate::server::check_cancelled()?; // the caller can leave during that read
                 }
-                let (left, why) = {
+                let held_back = 'check: {
                     let mut st = self.lock();
                     if let Some(now) = front {
                         self.set_foreground(&mut st, id, now);
@@ -212,34 +261,44 @@ impl Core {
                         RpcError::new(
                             "finished",
                             format!("{} has finished", crate::terminals::address(id)),
-                            format!("hc read {}", crate::terminals::address(id)),
+                            "read what it left with hc read",
                         )
                     })?;
                     t.check_program()?;
                     let (left, why) = wait(&st)?;
-                    if left.is_zero() {
+                    if !left.is_zero() {
+                        Some((left, why))
+                    } else {
                         let (out, mut steps) = prepare(&st, t)?;
-                        if matches!(steps.first(), Some(Step::Draft(_))) {
-                            let Step::Draft(bytes) = steps.remove(0) else { unreachable!() };
-                            let into = Staged::of(t);
-                            let Some(link) = st.link(id) else {
-                                return Err(unreachable_terminal(id));
-                            };
-                            if !link.try_send(&proto::frame(proto::INPUT, id, &bytes)) {
-                                return Err(unreachable_terminal(id));
+                        let draft = matches!(steps.first(), Some(Step::Draft(_))).then(|| Staged::of(t));
+                        let ends_draft = steps.iter().any(|step| matches!(step, Step::EndDraft(_)));
+                        if draft.is_some()
+                            && (staging.is_none() || st.gates.get(&id).is_none_or(|gate| gate.staging != draft))
+                        {
+                            // A crash must not leave this text without its hold: save that first, then check again.
+                            if saves == HOLD_SAVES {
+                                return Err(RpcError::new(
+                                    "unavailable",
+                                    format!("what runs in {} keeps changing", crate::terminals::address(id)),
+                                    "nothing was typed; retry once one program stays in front",
+                                ));
                             }
-                            let gate = st.gates.entry(id).or_default();
-                            gate.busy = true;
-                            gate.esc = false;
-                            gate.stale = true;
-                            gate.stage(into);
-                            break 'waiting (out, steps, turn);
+                            saves += 1;
+                            st.gates.entry(id).or_default().staging = draft;
+                            staging.get_or_insert_with(|| Staging(self, id));
+                            self.save(&st);
+                            break 'check None;
+                        }
+                        // The first frame is queued under the lock of the check: no report comes between.
+                        if !matches!(steps.first(), None | Some(Step::Pause(_)))
+                            && !self.write(&mut st, id, steps.remove(0))
+                        {
+                            return Err(unreachable_terminal(id));
                         }
                         let gate = st.gates.entry(id).or_default();
                         gate.busy = true;
                         gate.esc = false;
                         gate.stale = true;
-                        let ends_draft = steps.iter().any(|step| matches!(step, Step::EndDraft(_)));
                         if submits || ends_draft {
                             gate.draft = 0;
                             gate.reply = None;
@@ -247,13 +306,24 @@ impl Core {
                         if ends_draft {
                             gate.draft_ended = true;
                         }
-                        // The first frame is queued under the lock of the check: no report comes between.
-                        if !matches!(steps.first(), None | Some(Step::Pause(_))) {
-                            self.write(&mut st, id, steps.remove(0));
+                        if let Some(into) = draft {
+                            gate.stage(into);
                         }
                         break 'waiting (out, steps, turn);
                     }
-                    (left, why)
+                };
+                let Some((left, why)) = held_back else {
+                    drop(turn); // a slow disk holds up no other input
+                    let failed = match self.wait_for_save().await {
+                        Ok(Ok(())) => continue 'waiting,
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => e.message,
+                    };
+                    return Err(RpcError::new(
+                        "unavailable",
+                        format!("cannot save the hold for this text: {failed}"),
+                        "nothing was typed; check the disk, then retry",
+                    ));
                 };
                 if submits {
                     drop(turn);
@@ -262,13 +332,17 @@ impl Core {
                 sleep(left.min(Duration::from_millis(25)), why, held).await;
             }
         };
+        let mut cut = false;
         for step in steps {
             match step {
                 Step::Pause(d) => tokio::time::sleep(d).await,
                 step => {
                     let mut st = self.lock();
-                    self.write(&mut st, id, step);
+                    cut = !self.write(&mut st, id, step);
                 }
+            }
+            if cut {
+                break;
             }
         }
         let mut st = self.lock();
@@ -277,29 +351,29 @@ impl Core {
         if let Some(link) = st.link(id) {
             link.input(id, &held);
         }
-        Ok(out)
+        if cut { Err(cut_off(&st, id)) } else { Ok(out) }
     }
 
-    /// Puts a step's bytes in the queue of the holder that runs terminal `id`.
-    fn write(&self, st: &mut State, id: u32, step: Step) {
-        match step {
-            Step::FirstTask(bytes) => {
-                if st.link(id).is_some() {
-                    if let Some(t) = st.reg.terminals.get_mut(&id) {
-                        t.first_task_turn = Some(t.turn);
-                    }
-                    st.link(id).expect("delivery link").input(id, &bytes);
-                    self.save(st);
-                    self.changed.notify_waiters();
-                }
-            }
-            Step::Write(bytes) | Step::EndDraft(bytes) => {
-                if let Some(link) = st.link(id) {
-                    link.input(id, &bytes);
-                }
-            }
-            Step::Pause(_) | Step::Draft(_) => {}
+    /// Puts a step's bytes in the queue of the holder that runs terminal `id`;
+    /// false if no live program is linked to take them.
+    fn write(&self, st: &mut State, id: u32, step: Step) -> bool {
+        let first_task = matches!(step, Step::FirstTask(_));
+        let bytes = match step {
+            Step::FirstTask(bytes) | Step::Write(bytes) | Step::EndDraft(bytes) | Step::Draft(bytes) => bytes,
+            Step::Pause(_) => return true,
+        };
+        let live = st.reg.terminals.get(&id).is_some_and(Terminal::is_live);
+        if !live || !st.link(id).is_some_and(|link| link.input(id, &bytes)) {
+            return false;
         }
+        if first_task {
+            if let Some(t) = st.reg.terminals.get_mut(&id) {
+                t.first_task_turn = Some(t.turn);
+            }
+            self.save(st);
+            self.changed.notify_waiters();
+        }
+        true
     }
 
     /// Paste + Enter, after a person has paused typing (at once with `no_draft_wait`).
@@ -317,7 +391,16 @@ impl Core {
     }
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, SendIf::default(), true, false).await
+        let sent = self.send_message(id, text, false, SendIf::default(), true, false).await;
+        if sent.is_err() {
+            // Not submitted, though its paste may be in: no turn of it will end.
+            let mut st = self.lock();
+            if st.reg.terminals.get_mut(&id).and_then(|t| t.first_task_turn.take()).is_some() {
+                self.save(&st);
+                self.changed.notify_waiters();
+            }
+        }
+        sent
     }
 
     async fn send_message(
@@ -400,7 +483,7 @@ impl Core {
                 return Err(RpcError::new(
                     "unavailable",
                     format!("{} is still starting: its output has not settled", crate::terminals::address(id)),
-                    format!("nothing was typed; check hc read {}, then retry", crate::terminals::address(id)),
+                    "nothing was typed; check its screen with hc read, then retry",
                 ));
             }
             let at = Instant::now();
@@ -421,7 +504,7 @@ impl Core {
             for name in names {
                 let bytes = crate::keys::encode(screen, name)?;
                 if staged && draft::submits_key(name, &bytes) {
-                    return Err(draft_held(id));
+                    return Err(hold_active("draft_held", id));
                 }
                 let mut key = Gate::default();
                 key.track(&bytes, None);
@@ -440,7 +523,7 @@ impl Core {
             RpcError::new(
                 "finished",
                 format!("{} has finished", crate::terminals::address(id)),
-                format!("hc read {}", crate::terminals::address(id)),
+                "read what it left with hc read",
             )
         };
         let look = {
@@ -461,6 +544,9 @@ impl Core {
         let t = reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(finished)?;
         let (status, turn) = (state_word(t), t.turn);
         let released = gates.get_mut(&id).is_some_and(|g| g.release(t));
+        if released {
+            self.save(&st);
+        }
         Ok(crate::api::TypeResult { status, turn, held_ms: 0, hold_reason: None, released: Some(released) })
     }
 
@@ -490,20 +576,16 @@ impl Core {
             t.check_program()?;
         }
         self.settle(id, &mut held).await?;
+        // One text at a time, as others get the input queue while its hold is saved.
+        let types = self.lock().types.entry(id).or_default().clone();
+        let _type_turn = queued(&types, &mut held).await;
         // A fresh look at what runs in front: whether the text goes past the terminal's shell decides what ends it.
         let (status, turn, held_ms) = self
             .type_in(id, quiet(), false, true, true, &mut held, |st, t| {
                 refuse_blocked(t, force)?;
                 only_if.check(t)?;
                 if st.gates.get(&id).is_some_and(|g| g.staged(t)) {
-                    let address = crate::terminals::address(id);
-                    return Err(RpcError::new(
-                        "draft_present",
-                        format!("{address}'s input still holds text that hc type typed"),
-                        format!(
-                            "nothing was typed; a person presses Enter or you run hc type --release {address} first (see hc read {address})"
-                        ),
-                    ));
+                    return Err(hold_active("draft_present", id));
                 }
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 let steps = vec![Step::Draft(paste(screen.dec_mode(2004), text))];
@@ -531,7 +613,7 @@ impl Core {
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 let bytes = crate::keys::encode(screen, &key)?;
                 if st.gates.get(&id).is_some_and(|g| g.staged(t)) && draft::submits_key(&key, &bytes) {
-                    return Err(draft_held(id));
+                    return Err(hold_active("draft_held", id));
                 }
                 Ok((key, vec![Step::Write(bytes)]))
             })

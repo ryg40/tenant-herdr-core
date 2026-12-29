@@ -786,3 +786,32 @@ fn title_changes_are_saved_shortly_after_not_right_away() {
     assert_eq!(saved(), "", "saved on a title change");
     wait_until("title saved", || saved() == "spin 9");
 }
+
+#[test]
+fn output_past_the_holders_tail_during_a_planned_restart_is_marked_missing() {
+    let mut s = Session::new();
+    s.env.push(("HC_HOLDER_GRACE_MS".into(), "60000".into())); // no core until this test starts one
+    let (go, done) = (s.root.join("go"), s.root.join("done"));
+    let script = format!(
+        "echo before; while [ ! -e {} ]; do sleep 0.02; done; head -c 1500000 /dev/zero | tr '\\0' x; echo; echo after; touch {}; sleep 100",
+        go.display(),
+        done.display()
+    );
+    let t = run(&s, &["sh", "-c", &script]);
+    wait_text(&s, &t, "before");
+    let old = status(&s)["pid"].as_i64().unwrap();
+    s.connect().call(1, "server.restart", serde_json::json!({}));
+    wait_until("old core exit", || !pid_alive(old));
+    std::fs::write(&go, "").unwrap();
+    wait_until("the output nobody read", || done.exists());
+
+    let marked = |when: &str| {
+        assert_eq!(get(&s, &t)["screen"], "inexact", "{when}");
+        let read = s.json(&["read", &t, "--lines", "10"]);
+        assert_eq!(read["complete"], false, "{when}");
+        assert!(read["text"].as_str().unwrap().contains("after"), "{when}");
+    };
+    marked("after the restart that lost output");
+    s.json(&["server", "restart"]);
+    marked("after another one: the output is still missing");
+}

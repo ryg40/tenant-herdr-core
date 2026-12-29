@@ -370,6 +370,63 @@ fn a_machine_shows_the_version_its_line_last_saw() {
     });
 }
 
+/// The machine list can't be saved while a folder is where its new copy goes.
+fn block_saves(s: &Session) -> std::path::PathBuf {
+    let blocker = s.root.join("state/herdr-core/test/machines.tmp");
+    std::fs::create_dir_all(&blocker).unwrap();
+    blocker
+}
+
+#[test]
+fn a_machine_change_that_cannot_be_saved_fails_and_changes_nothing() {
+    let (rohan, other) = (Session::new(), Session::new());
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan), ("other", &other)]));
+    s.json(&["machine", "add", "rohan"]);
+    let address = run(&s, &["--on", "rohan", "sleep", "100"]);
+    let seen = |s: &Session| {
+        let m = s.json(&["machine", "ls"])["machines"].clone();
+        let names: Vec<_> = m.as_array().unwrap().iter().map(|m| (m["name"].clone(), m["state"].clone())).collect();
+        (names, s.json(&["ls"])["terminals"][0]["address"].clone())
+    };
+    wait_until("rohan's terminal listed", || seen(&s).1 == address.as_str());
+    let before = seen(&s);
+
+    let blocker = block_saves(&s);
+    let changes: [&[&str]; 3] =
+        [&["machine", "rename", "rohan", "vps"], &["machine", "rm", "rohan"], &["machine", "add", "other"]];
+    let done: Vec<_> = changes.iter().filter(|change| s.hc(change).status.success()).collect();
+    assert!(done.is_empty(), "reported as done: {done:?}");
+    assert_eq!(seen(&s), before, "as it was, its line and terminals too");
+
+    std::fs::remove_dir(blocker).unwrap();
+    restart(&s);
+    wait_until("the same after a restart", || seen(&s) == before);
+    for change in changes {
+        s.json(&change.iter().map(|a| if *a == "rohan" && change[1] == "rm" { "vps" } else { a }).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_seen_version_that_cannot_be_saved_is_not_shown_as_the_saved_one() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    s.hc(&["server", "stop"]);
+    let saved = s.root.join("state/herdr-core/test/machines.json");
+    let stale = std::fs::read_to_string(&saved).unwrap().replace(env!("CARGO_PKG_VERSION"), "0.0.1");
+    std::fs::write(&saved, stale).unwrap();
+    let blocker = block_saves(&s);
+    let machine = || s.json(&["machine", "ls"])["machines"][0].clone();
+    wait_until("connected", || machine()["state"] == "connected");
+    assert_eq!(machine()["version"], "0.0.1", "what a restart would show");
+    // The next line saves it.
+    std::fs::remove_dir(blocker).unwrap();
+    rohan.hc(&["server", "restart"]);
+    wait_until("version refreshed", || machine()["version"] == env!("CARGO_PKG_VERSION"));
+}
+
 #[test]
 fn another_session_on_the_same_box_is_another_machine() {
     let rohan = Session::new();

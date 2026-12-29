@@ -240,9 +240,19 @@ pub fn wait_for_socket(path: &std::path::Path, what: &str) -> Result<Stream, Str
 
 const CLOSED: &str = "the core closed the connection";
 
+/// What to do after a call that may have done its work already when it was cut off:
+/// typed something, or started a program (with its task).
+pub fn check_first(method: &str, params: &Value) -> Option<&'static str> {
+    match method {
+        "terminal.run" => Some("it may still have started; check hc ls --all before retrying"),
+        _ => crate::input::in_doubt(method, params),
+    }
+}
+
 /// A call the core cut off: if a core answers again soon it was a restart
-/// (an update, usually) and the command can simply run again.
-pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
+/// (an update, usually) and the command can run again, unless it says to
+/// `check_first` (see there).
+pub fn explain_closed(paths: &Paths, check_first: Option<&str>, err: RpcError) -> RpcError {
     if err.message != CLOSED {
         return err;
     }
@@ -254,7 +264,7 @@ pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
             return RpcError::new(
                 "unavailable",
                 "the core restarted while this ran (an update?)",
-                "run the command again; terminals kept running",
+                check_first.unwrap_or("run the command again; terminals kept running"),
             );
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -262,7 +272,10 @@ pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
     RpcError::new(
         "unavailable",
         "the core stopped while this ran",
-        "run the command again to start it; see core.log in the state directory if it keeps stopping",
+        format!(
+            "{}; see core.log in the state directory if it keeps stopping",
+            check_first.unwrap_or("run the command again to start it")
+        ),
     )
 }
 

@@ -306,6 +306,7 @@ impl Core {
         };
         if let Some(id) = id {
             let (bytes, answered) = Self::viewer(&mut st, conn, channel).unwrap().1.answers.input(bytes, automatic);
+            let held = st.gates.get(&id).is_some_and(crate::input::Gate::has_staged);
             let mut now = Vec::new();
             let mut from = 0;
             let viewer = Some((conn, channel));
@@ -318,6 +319,9 @@ impl Core {
                 from = end;
             }
             now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
+            if held && !st.gates[&id].has_staged() {
+                self.save(&st); // their Enter ended the hold of `terminal.type`: a crash must not bring it back
+            }
             if let Some(link) = st.link(id) {
                 link.input(id, &now);
             }

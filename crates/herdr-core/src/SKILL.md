@@ -50,10 +50,27 @@ Template launches allow up to 60 seconds for readiness, retrying startup
 settle failures with the same safety rules as `send` (including its startup
 age limit). This covers slow startup without waiting forever on a dialog.
 Check `first_message.sent` in a launch with a task. If false, the task was
-NOT sent; `hc get <t>` keeps `first_message: {sent: false, reason}` for later
-inspection, even after the core restarts. To recover: `hc read <t>`; resolve readiness first (a trust dialog may need
-`hc keys <t> down enter`), then send the task. Do not blindly resend after a
-failed send: it may still have arrived; read first.
+NOT submitted, but its text can still stand in the input; `hc get <t>` keeps
+`first_message: {sent: false, reason}` for later inspection, even after the core
+restarts. To recover: `hc read <t>`; resolve readiness first (a trust dialog may need
+`hc keys <t> down enter`); clear a left-over text (often `hc keys <t> ctrl+u`;
+read again to see it gone), then send the task.
+
+`send`, `type`, `keys` and `interrupt` succeed only when all input was queued for
+the terminal's running program. After each failure, read (`hc read <t>`) before
+you send again. The error text says what is known: nothing went in; only a part
+did (it can be a text without its Enter); or the outcome is open: the operation
+may already have completed, the call was cancelled after it went to another
+machine, the connection was lost, a machine did not answer in time, or the core
+stopped or restarted meanwhile. Then all of it can be in.
+
+This, and the hold of `hc type` that outlives a crash, need a new enough hc on
+the machine of the terminal. Releases up to 0.1.23 can report success for lost
+input, and lose the hold in a crash. `hc --json server status` names the version
+of the running core. This check tells the releases apart (up to 0.1.23: exit 1):
+`hc schema | jq -e '.components.schemas.WaitResult.properties.uncertain != null'`.
+Run both on the machine of the terminal, as the same user and in the same hc
+session (`HC_SESSION`). They prove nothing for a build of your own: know its commit.
 
 ## Talk, wait, and collect results
 
@@ -78,6 +95,10 @@ marked incomplete with `why` set to that status; no scroll input is sent.
 A stitched read can also be incomplete: `why: gap` means it scrolled past
 blank rows taller than the screen (often a picture) and rows there may be
 missing; `why: unaligned` means it lost its place, and older output is missing.
+After a core crash, or a restart or update during which a program printed more
+than 1 MiB, `hc get` shows `screen: inexact` and reads of what hc kept stay
+incomplete. Only a full-screen program whose history hc scrolled itself
+(`how: stitched`) can still give a complete read.
 
 Keep doing useful work while children work. When you need their results:
 
@@ -100,6 +121,12 @@ children finish:
   After a core crash, an unchanged final root word/turn cannot prove completion:
   a repeated done, or done followed by idle while core was absent, may leave
   the task pending until another root report or exit.
+- `uncertain: true`: the connection to a machine dropped or was away during the
+  wait, so the `--output` text or a child's news (`any`) may have come unseen, or
+  the children there are missing from the answer. `any` can then end with no
+  child listed. Check with `hc read <t>` or `hc ls --all` before you wait again.
+  While a machine is away, `all` ends at once when nothing works elsewhere:
+  repeat it only once `hc machine ls` shows that machine `connected`.
 - `not_started` from `send --wait`: it hasn't begun; read before deciding.
 - `hc wait <t>` waits for just that terminal. Plain programs have no agent
   status, so it normally waits for exit. `hc read <t>` gets output afterward.
@@ -121,7 +148,8 @@ that fit in a duration. If the config is invalid, delivery uses defaults and
 logs the config error once in `core.log`. Reverse sends allow at least the
 default 60-second hold, but a parent configured above that
 can still outwait a child with a shorter limit. Sends to an added machine keep
-waiting while its line is alive.
+waiting while its line is alive. A note that was cut off before its Enter is
+typed again, so it can arrive twice.
 
 `hc send --no-draft-wait` types at once, with no quiet pause and no draft hold,
 so it can submit a person's unfinished text together with the message. It
@@ -171,7 +199,10 @@ keep the hold. Guessed clears (`ctrl+u`, `ctrl+c`, Esc Esc, erasing to zero)
 keep the hold. The hold ends only on a person's Enter (viewer input), the end
 or replacement of the program (or its shell back in front on Unix when typed
 past it with a readable foreground), or `hc type --release <t>` (types nothing
-and reports `released`; use only when you know the input is empty). A viewer
+and reports `released`; use only when you know the input is empty). A restart
+or crash of the core keeps the hold: it is saved before the text goes out, so
+after a crash in between it can hold an empty input, with the same ends. When
+it cannot be saved, `hc type` types nothing (`unavailable`). A viewer
 that types is a person for the core. A second `hc type` while held is
 `draft_present` (exit 13). Cancelling locally before the first frame types
 nothing. After forwarding to another machine, a timeout or cancel has an

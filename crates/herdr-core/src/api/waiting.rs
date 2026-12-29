@@ -111,6 +111,7 @@ pub(super) fn as_is(t: &Terminal, ended: bool) -> WaitResult {
         signal: t.signal,
         children: Vec::new(),
         from: None,
+        uncertain: false,
     }
 }
 
@@ -132,7 +133,8 @@ pub(super) fn children_of(core: &Core, p: &WaitParams) -> Result<(Option<u32>, S
 
 /// Children here and on every machine the parent started work on, waited on
 /// together: `any` ends with the first news anywhere, `all` once none is
-/// working anywhere. A machine that can't be reached is left out.
+/// working anywhere. A machine that gave no answer is left out, and the reply is
+/// `uncertain`; so is `any` once a line dropped, as that may have cost news.
 pub(super) async fn wait_children_everywhere(
     core: &Arc<Core>,
     p: &WaitParams,
@@ -149,6 +151,7 @@ pub(super) async fn wait_children_everywhere(
         return wait_children(core, p, mode, timeout, false).await;
     };
     let mut sides = tokio::task::JoinSet::new();
+    let dropped = Arc::new(AtomicBool::new(false));
     let local = WaitParams {
         terminal: p.terminal.clone(),
         children: p.children,
@@ -165,23 +168,31 @@ pub(super) async fn wait_children_everywhere(
             "timeout": timeout.as_secs_f64(),
             "caller": p.caller.as_ref().map(|c| format!("{}/{c}", core.info.id)),
         });
-        let c = core.clone();
+        let (c, dropped) = (core.clone(), dropped.clone());
         sides.spawn(async move {
-            let r = crate::remote::forward(&c, &machine, "terminal.wait", params).await?;
+            let r = crate::remote::forward_waiting(&c, &machine, "terminal.wait", params, &dropped).await?;
             serde_json::from_value::<WaitResult>(r).map_err(|e| RpcError::internal(e.to_string()))
         });
     }
     let mut merged: Option<WaitResult> = None;
+    let mut silent = false;
     while let Some(side) = sides.join_next().await {
-        let Ok(Ok(r)) = side else { continue };
-        // News or a message anywhere ends `any` (dropping the others cancels them there).
-        if r.reason == "message" || (mode == "any" && r.ended && !r.children.is_empty()) {
+        let Ok(Ok(mut r)) = side else {
+            silent = true;
+            continue;
+        };
+        let may_be_told = r.uncertain && r.ended;
+        r.uncertain |= silent || (mode == "any" && dropped.load(Ordering::Relaxed));
+        // News or a message anywhere ends `any` (dropping the others cancels them there), and so
+        // does a machine with nothing left to wait for whose last news a dropped line may have taken.
+        if r.reason == "message" || (mode == "any" && (may_be_told || (r.ended && !r.children.is_empty()))) {
             return Ok(WaitResult { terminal: crate::terminals::address(parent), ..r });
         }
         merged = Some(match merged {
             None => WaitResult { terminal: crate::terminals::address(parent), ..r },
             Some(mut m) => {
                 m.children.extend(r.children);
+                m.uncertain |= r.uncertain;
                 if !r.ended {
                     (m.ended, m.reason) = (false, r.reason);
                 }
@@ -189,7 +200,9 @@ pub(super) async fn wait_children_everywhere(
             }
         });
     }
-    merged.ok_or_else(|| RpcError::new("unavailable", "no answer from any machine", ""))
+    merged
+        .map(|m| WaitResult { uncertain: m.uncertain || silent, ..m })
+        .ok_or_else(|| RpcError::new("unavailable", "no answer from any machine", ""))
 }
 
 /// Decided from the children's current facts, again on every change:
@@ -220,6 +233,7 @@ pub(super) async fn wait_children(
         signal: None,
         children,
         from: None,
+        uncertain: false,
     };
     let any = mode == "any";
     let caller = p.caller.clone();
