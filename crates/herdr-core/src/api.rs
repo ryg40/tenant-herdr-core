@@ -27,6 +27,7 @@ pub const FEATURES: &[&str] = &[
     "put_chunks",
     crate::send_if::FEATURE,
     crate::send_if::KEYS_FEATURE,
+    crate::send_if::INPUT_FEATURE,
     crate::input::TYPE_FEATURE,
 ];
 pub const FINISHED_LINES: usize = 1000;
@@ -107,7 +108,7 @@ methods! { Ctx<'_>;
         "Set or remove labels (free-form `key=value`, never interpreted).",
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable"];
     "terminal.read" => terminal_read, ReadParams => ReadResult,
-        "The screen plus `lines` of history as text, live or finished.",
+        "The screen plus `lines` of history as text, live or finished. `input_revision` was taken under the same lock as the screen: give it to `terminal.keys` as `if_input_revision`. It is left out, with `input_recent`, while the core has reason to think that the screen does not show the last input yet; `input_recent` names the reasons and the limits.",
         errors ["not_found", "machine_unknown"];
     "terminal.attach" => terminal_attach, AttachParams => AttachResult,
         "Open a raw stream to a live terminal on this framed connection (see `hello` with `framed`). Loss ends the stream even when kept; reattach after the restarted event.",
@@ -122,7 +123,7 @@ methods! { Ctx<'_>;
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
         errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable"];
     "terminal.keys" => terminal_keys, KeysParams => KeysResult,
-        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). Success means every key was queued for the running program. An `unavailable` or `finished` error says what is known: none went in, only a part, or, when it may already have happened (a save that timed out, a lost or late answer of another machine), perhaps all: read before you press again. An older core on the terminal's machine can report success for lost input (see `terminal.send`). A machine whose core can't check these conditions gives `needs_update`.",
+        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). `if_input_revision` (the `input_revision` of a `terminal.read`) is checked with them and presses only if no input reached the terminal since that read; null is `invalid_params`, and a core without the `input_revision` feature in `hello` ignores it: check `hello` on the same connection. It covers the first key only: send one key. Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). Success means every key was queued for the running program. An `unavailable` or `finished` error says what is known: none went in, only a part, or, when it may already have happened (a save that timed out, a lost or late answer of another machine), perhaps all: read before you press again. An older core on the terminal's machine can report success for lost input (see `terminal.send`). A machine whose core can't check these conditions gives `needs_update`.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "status_mismatch", "draft_held", "needs_update", "invalid_params"];
     "terminal.interrupt" => terminal_interrupt, InterruptParams => InterruptResult,
         "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates. Its success and its `unavailable` errors mean what they do for `terminal.keys`. Refuses with `draft_held` while a `terminal.type` draft is held if the terminal's stop key is Enter.",
@@ -407,7 +408,9 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
         let lines = p.lines.min(FINISHED_LINES);
         let result = match core.stitch(id, lines).await {
             Some((text, complete, why)) => {
-                ReadResult { text, complete, how: "stitched".into(), why: why.map(Into::into) }
+                // Many screens over time, and the scrolling was input itself: no revision stands for them.
+                let how = "stitched".into();
+                ReadResult { text, complete, how, why: why.map(Into::into), input_revision: None, input_recent: false }
             }
             None => {
                 let st = core.lock();
@@ -419,7 +422,8 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
                     .and_then(|t| t.status.as_ref())
                     .filter(|s| matches!(s.state.as_str(), "working" | "blocked" | "error"))
                     .map(|s| s.state.clone());
-                ReadResult { text, complete: false, how: "screen".into(), why }
+                let (input_revision, input_recent) = input_revision(&st, id);
+                ReadResult { text, complete: false, how: "screen".into(), why, input_revision, input_recent }
             }
         };
         core.flush_observed().await?;
@@ -444,15 +448,25 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
         if p.lines > 0 && !t.is_live() && t.full_screen {
             complete = false;
         }
+        let (input_revision, input_recent) = input_revision(&st, id);
         ReadResult {
             text: all[start..].join("\n"),
             complete,
             how: if p.lines == 0 { "screen" } else { "history" }.into(),
             why: None,
+            input_revision,
+            input_recent,
         }
     };
     core.flush_observed().await?;
     Ok(result)
+}
+
+/// `input_revision` and `input_recent` of a read, under the lock its screen is read with.
+fn input_revision(st: &crate::runtime::State, id: u32) -> (Option<u64>, bool) {
+    let live = st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && st.screens.contains_key(&id));
+    let revision = st.input_revision(id).filter(|_| live);
+    (revision, live && revision.is_none())
 }
 
 async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult, RpcError> {
@@ -500,6 +514,7 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
         blocked_kind: None,
         app: p.if_app,
         records: p.if_record,
+        input: None,
     };
     let sent = core.send(id, &text, p.force, only_if, p.no_draft_wait).await?;
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
@@ -587,6 +602,7 @@ async fn terminal_type(core: Ctx<'_>, p: TypeParams) -> Result<TypeResult, RpcEr
             blocked_kind: None,
             app: p.if_app,
             records: p.if_record,
+            input: None,
         };
         core.type_text(id, text, p.force, only_if).await?
     };
@@ -599,8 +615,13 @@ async fn terminal_type(core: Ctx<'_>, p: TypeParams) -> Result<TypeResult, RpcEr
 
 async fn terminal_keys(core: Ctx<'_>, p: KeysParams) -> Result<KeysResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
-    let only_if =
-        crate::send_if::SendIf { state: None, blocked_kind: p.if_blocked, app: p.if_app, records: p.if_record };
+    let only_if = crate::send_if::SendIf {
+        state: None,
+        blocked_kind: p.if_blocked,
+        app: p.if_app,
+        records: p.if_record,
+        input: p.if_input_revision,
+    };
     let (status, turn) = core.keys(id, &p.keys, only_if).await?;
     core.saw(p.caller.as_deref(), id);
     core.flush_observed().await?;

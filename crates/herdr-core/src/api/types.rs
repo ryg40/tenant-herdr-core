@@ -58,6 +58,11 @@ pub fn labels(labels: &[Label]) -> BTreeMap<String, String> {
     labels.iter().map(|Label(k, v)| (k.clone(), v.clone())).collect()
 }
 
+/// A condition whose value must be there: a caller that passes on a missing revision as null gets an error, no key.
+fn not_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 /// The word a person or agent types for a value (`idle`, `any`, ...).
 pub fn word<T: clap::ValueEnum>(v: &T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_string()).unwrap_or_default()
@@ -413,6 +418,21 @@ pub struct ReadResult {
     /// lost its place; what it read before that is there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Names the last input to the program, for `if_input_revision` of `terminal.keys`: it changes with each input
+    /// (keys, pastes, mouse and focus reports, from people and agents), and no other terminal has it while the core
+    /// runs. A restarted core starts at a random value, so a repeat is very unlikely, not impossible. It does not
+    /// change with output or with answers to the program's own queries (from a viewer: what it sends as
+    /// AUTOMATIC_INPUT). Only compare it. Left out when finished, when `how` is "stitched", and with
+    /// `input_recent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_revision: Option<u64>,
+    /// The screen may not show the last input yet: it (or the start of the program or the core) is younger than the
+    /// quiet pause (3 s), the core received no output since it queued it (after a focus report or the program's
+    /// start none is needed), or a synchronized redraw (DEC mode 2026) is open. Read again later for an
+    /// `input_revision`. One is no proof that the program handled the input: the output can be older and late, an
+    /// echo, something else (a clock), or a partial redraw without that mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_recent: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -610,6 +630,12 @@ pub struct KeysParams {
     #[serde(default, with = "label_map", skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "BTreeMap<String, String>")]
     pub if_record: Vec<Label>,
+    /// Only press if no input reached the terminal since the read that gave this `input_revision` (hc read --json).
+    /// Covers the first key only: give one
+    #[arg(long = "if-input-revision", value_name = "REVISION")]
+    #[serde(default, deserialize_with = "not_null", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub if_input_revision: Option<u64>,
     /// Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...
     #[arg(required = true)]
     pub keys: Vec<String>,

@@ -149,6 +149,19 @@ async fn guarded_keys_to_a_machine_whose_core_lacks_it_needs_an_update_and_sends
         assert_eq!(res.unwrap_err().kind, "needs_update");
         assert!(sent.try_recv().is_err(), "nothing went to the machine");
     }
+    // A core with the other conditions of keys can still lack the one on the input revision; null is no "no condition".
+    let (frames, mut sent_later) = mpsc::unbounded_channel();
+    let later = Line::new(frames, &json!({"features": ["send_conditions", "type_draft", "keys_conditions"]}));
+    core.lock().lines.insert("away".into(), LineState::Connected(later));
+    for revision in [json!(7), Value::Null] {
+        let params = json!({"terminal": "t1", "keys": ["1"], "if_blocked": "question", "if_input_revision": revision});
+        let res = tokio::time::timeout(Duration::from_secs(2), forward_once(&core, &machine, "terminal.keys", params))
+            .await
+            .expect("guarded keys must fail before waiting on the line");
+        assert_eq!(res.unwrap_err().kind, "needs_update");
+        assert!(sent_later.try_recv().is_err(), "nothing went to the machine");
+    }
+    core.lock().lines.insert("away".into(), LineState::Connected(older.clone()));
     // Unguarded keys still forward to an older core.
     let c = core.clone();
     let m = machine.clone();

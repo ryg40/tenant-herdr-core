@@ -44,6 +44,12 @@ after its reply. Use framed mode for `terminal.attach` and the four upload
 methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
 `terminal.put_abort`. Other methods work in both modes.
 
+A core ignores a param it does not know. Before a call with a condition that
+a feature names (`terminal.keys` with `if_input_revision`: `input_revision`),
+send `hello` on that same connection and look for the feature in
+`hello.features`: a core reached before, or a read that gave a revision, does
+not prove what this connection reaches.
+
 ## Framed mode
 
 Every frame: `[channel u32 LE][kind u8][len u32 LE][payload]`, payload at
@@ -81,6 +87,8 @@ Cores advertise `automatic_input` in `hello.features`; `terminal.attach` confirm
 `automatic_input: true` only for a supporting path. Clients must require both before
 sending kind 6; absent/false means send DATA (legacy activity behavior). Old cores
 ignore unknown local frame kinds, so sending kind 6 without negotiation loses input.
+The core trusts the tag: kind 6 does not change the `input_revision` of `terminal.read`,
+so a key sent as kind 6 would not stop a `terminal.keys` with `if_input_revision`.
 Relays preserve the tag and close a previously capable stream if support is lost
 on reconnect; attach again to negotiate the fallback. Untagged DATA is unchanged.
 Observers may opt in with `resize_notifications: true` on `terminal.attach`:

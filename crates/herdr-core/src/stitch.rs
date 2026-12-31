@@ -286,10 +286,7 @@ impl Core {
         let result = self.scroll_and_read(id, lines).await;
         let mut st = self.lock();
         st.stitching.remove(&id);
-        let held = st.gates.entry(id).or_default().set_busy(false);
-        if let Some(link) = st.link(id) {
-            link.input(id, &held);
-        }
+        let held = st.flush_held(id);
         if st.screens.contains_key(&id) {
             let paint = crate::viewers::first_paint(&st, id, 0);
             let recovering = st.screens[&id].continuation().is_none();
@@ -445,7 +442,7 @@ impl Core {
         let mut st = self.lock();
         let Some(wheel) = st.screens.get(&id).map(|screen| screen.wheel(up).repeat(notches)) else { return false };
         st.gates.entry(id).or_default().wrote(&wheel);
-        st.link(id).is_some_and(|link| link.input(id, &wheel))
+        st.input(id, &wheel)
     }
 
     fn rows(&self, id: u32) -> Option<Vec<String>> {

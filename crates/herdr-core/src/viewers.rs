@@ -322,7 +322,9 @@ impl Core {
             if held && !st.gates[&id].has_staged() {
                 self.save(&st); // their Enter ended the hold of `terminal.type`: a crash must not bring it back
             }
-            if let Some(link) = st.link(id) {
+            if !automatic {
+                st.input(id, &now);
+            } else if let Some(link) = st.link(id) {
                 link.input(id, &now);
             }
         }
@@ -364,8 +366,8 @@ impl Core {
         {
             let report = if focused { b"\x1b[I" } else { b"\x1b[O" };
             st.gates.entry(id).or_default().wrote(report);
-            if let Some(link) = st.link(id) {
-                link.input(id, report);
+            if st.link(id).is_some_and(|link| link.input(id, report)) {
+                st.count_input(id, false); // many programs draw nothing for it
             }
         }
     }

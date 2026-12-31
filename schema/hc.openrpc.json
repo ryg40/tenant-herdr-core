@@ -772,6 +772,19 @@
             "description": "\"screen\", \"history\", or \"stitched\" (a full-screen app, read by scrolling it).",
             "type": "string"
           },
+          "input_recent": {
+            "description": "The screen may not show the last input yet: it (or the start of the program or the core) is younger than the\nquiet pause (3 s), the core received no output since it queued it (after a focus report or the program's\nstart none is needed), or a synchronized redraw (DEC mode 2026) is open. Read again later for an\n`input_revision`. One is no proof that the program handled the input: the output can be older and late, an\necho, something else (a clock), or a partial redraw without that mark.",
+            "type": "boolean"
+          },
+          "input_revision": {
+            "description": "Names the last input to the program, for `if_input_revision` of `terminal.keys`: it changes with each input\n(keys, pastes, mouse and focus reports, from people and agents), and no other terminal has it while the core\nruns. A restarted core starts at a random value, so a repeat is very unlikely, not impossible. It does not\nchange with output or with answers to the program's own queries (from a viewer: what it sends as\nAUTOMATIC_INPUT). Only compare it. Left out when finished, when `how` is \"stitched\", and with\n`input_recent`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "text": {
             "type": "string"
           },
@@ -1659,7 +1672,7 @@
       "name": "Apache-2.0"
     },
     "title": "herdr-core",
-    "version": "0.1.24"
+    "version": "0.1.25"
   },
   "methods": [
     {
@@ -2449,7 +2462,7 @@
       }
     },
     {
-      "description": "The screen plus `lines` of history as text, live or finished.",
+      "description": "The screen plus `lines` of history as text, live or finished. `input_revision` was taken under the same lock as the screen: give it to `terminal.keys` as `if_input_revision`. It is left out, with `input_recent`, while the core has reason to think that the screen does not show the last input yet; `input_recent` names the reasons and the limits.",
       "errors": [
         {
           "code": -32000,
@@ -3163,7 +3176,7 @@
       }
     },
     {
-      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). Success means every key was queued for the running program. An `unavailable` or `finished` error says what is known: none went in, only a part, or, when it may already have happened (a save that timed out, a lost or late answer of another machine), perhaps all: read before you press again. An older core on the terminal's machine can report success for lost input (see `terminal.send`). A machine whose core can't check these conditions gives `needs_update`.",
+      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `if_blocked` (status `blocked` with that exact OSC 7501 `kind`), `if_app` and `if_record` are checked once, under the lock as the first key goes out, else `status_mismatch` (no key pressed); with any of them, a shell detected in front or an unreadable foreground refuses too (Unix). `if_input_revision` (the `input_revision` of a `terminal.read`) is checked with them and presses only if no input reached the terminal since that read; null is `invalid_params`, and a core without the `input_revision` feature in `hello` ignores it: check `hello` on the same connection. It covers the first key only: send one key. Then every key of the batch is checked and sent with no new condition check: an unknown key refuses with `invalid_params`, and a batch containing Enter refuses with `draft_held` while a `terminal.type` draft is held (other keys pass without ending the hold). Success means every key was queued for the running program. An `unavailable` or `finished` error says what is known: none went in, only a part, or, when it may already have happened (a save that timed out, a lost or late answer of another machine), perhaps all: read before you press again. An older core on the terminal's machine can report success for lost input (see `terminal.send`). A machine whose core can't check these conditions gives `needs_update`.",
       "errors": [
         {
           "code": -32000,
@@ -3257,6 +3270,17 @@
               "string",
               "null"
             ]
+          }
+        },
+        {
+          "description": "Only press if no input reached the terminal since the read that gave this `input_revision` (hc read --json).\nCovers the first key only: give one",
+          "name": "if_input_revision",
+          "required": false,
+          "schema": {
+            "description": "Only press if no input reached the terminal since the read that gave this `input_revision` (hc read --json).\nCovers the first key only: give one",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         {

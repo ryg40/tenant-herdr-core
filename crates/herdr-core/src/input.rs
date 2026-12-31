@@ -57,7 +57,8 @@ pub(crate) fn env_ms(var: &str, default: u64) -> Duration {
     Duration::from_millis(std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default))
 }
 
-/// How long a person must have stopped typing before an agent's send goes in.
+/// How long a person must have stopped typing before an agent's send goes in, and the least age of the last input
+/// for a read to give an `input_revision`.
 pub fn quiet() -> Duration {
     env_ms("HC_QUIET_MS", 3000)
 }
@@ -206,6 +207,8 @@ impl Core {
     /// `submits`: also wait for their unfinished draft, releasing immediately on send/clear.
     /// `hold` false: wait for neither, only for the short gap after their Enter or clear.
     /// `look`: read what runs in front just before the state lock, so `prepare` sees it fresh.
+    /// `only_if`: a key whose input revision can no longer match is refused at once, in the queue and in the quiet
+    /// pause, because others can go on typing. `prepare` checks the rest.
     /// `held` gets the time of each wait. `prepare` runs again when its draft had to be saved first.
     #[allow(clippy::too_many_arguments)]
     pub async fn type_in<T>(
@@ -215,6 +218,7 @@ impl Core {
         submits: bool,
         hold: bool,
         look: bool,
+        only_if: &SendIf,
         held: &mut Held,
         prepare: impl Fn(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
@@ -245,7 +249,24 @@ impl Core {
                     sleep(left.min(Duration::from_millis(25)), why, held).await;
                 }
             }
-            let turn = queued(&queue, held).await;
+            let turn = match only_if.input {
+                None => queued(&queue, held).await,
+                Some(_) => {
+                    // Its turn can be behind a key that waits for as long as a person types.
+                    let mut turn = std::pin::pin!(queued(&queue, held));
+                    loop {
+                        {
+                            let st = self.lock();
+                            if st.reg.terminals.get(&id).is_some_and(Terminal::is_live) {
+                                only_if.check_input(&st, id)?;
+                            }
+                        }
+                        if let Ok(turn) = tokio::time::timeout(Duration::from_millis(25), &mut turn).await {
+                            break turn;
+                        }
+                    }
+                }
+            };
             loop {
                 crate::server::check_cancelled()?;
                 let front = if look { Some(self.read_foreground(id).await) } else { None };
@@ -265,6 +286,7 @@ impl Core {
                         )
                     })?;
                     t.check_program()?;
+                    only_if.check_input(&st, id)?;
                     let (left, why) = wait(&st)?;
                     if !left.is_zero() {
                         Some((left, why))
@@ -346,11 +368,7 @@ impl Core {
             }
         }
         let mut st = self.lock();
-        let gate = st.gates.entry(id).or_default();
-        let held = gate.set_busy(false);
-        if let Some(link) = st.link(id) {
-            link.input(id, &held);
-        }
+        st.flush_held(id);
         if cut { Err(cut_off(&st, id)) } else { Ok(out) }
     }
 
@@ -363,7 +381,7 @@ impl Core {
             Step::Pause(_) => return true,
         };
         let live = st.reg.terminals.get(&id).is_some_and(Terminal::is_live);
-        if !live || !st.link(id).is_some_and(|link| link.input(id, &bytes)) {
+        if !live || !st.input(id, &bytes) {
             return false;
         }
         if first_task {
@@ -423,10 +441,10 @@ impl Core {
         }
         self.settle(id, &mut held).await?;
         let (status, turn, reported, held_ms) = self
-            .type_in(id, quiet(), true, !no_draft_wait, only_if.looks(), &mut held, |st, t| {
+            .type_in(id, quiet(), true, !no_draft_wait, only_if.looks(), &only_if, &mut held, |st, t| {
                 let word = state_word(t);
                 refuse_blocked(t, force)?;
-                only_if.check(t)?;
+                only_if.check(st, t)?;
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 // A template may say how its agent submits (default: Enter after 200 ms).
                 let submit = match &t.submit {
@@ -492,12 +510,13 @@ impl Core {
         }
     }
 
-    /// Named keys, after a person has paused typing. Checks `only_if` under the lock as the first key goes out,
+    /// Named keys, after a person has paused typing. Checks `only_if` under the lock as the first key goes out
+    /// (an old input revision also before, so that it is refused at once),
     /// then refuses unknown keys (`invalid_params`) and Enter while a `terminal.type` draft is held (`draft_held`).
     pub async fn keys(&self, id: u32, names: &[String], only_if: SendIf) -> Result<(Option<String>, u64), RpcError> {
         let look = only_if.looks() || self.lock().gates.get(&id).is_some_and(Gate::has_staged);
-        self.type_in(id, quiet(), false, true, look, &mut Held::default(), |st, t| {
-            only_if.check(t)?;
+        self.type_in(id, quiet(), false, true, look, &only_if, &mut Held::default(), |st, t| {
+            only_if.check(st, t)?;
             let screen = st.screens.get(&id).expect("live terminal has a screen");
             let staged = st.gates.get(&id).is_some_and(|g| g.staged(t));
             let mut steps = Vec::new();
@@ -581,9 +600,9 @@ impl Core {
         let _type_turn = queued(&types, &mut held).await;
         // A fresh look at what runs in front: whether the text goes past the terminal's shell decides what ends it.
         let (status, turn, held_ms) = self
-            .type_in(id, quiet(), false, true, true, &mut held, |st, t| {
+            .type_in(id, quiet(), false, true, true, &only_if, &mut held, |st, t| {
                 refuse_blocked(t, force)?;
-                only_if.check(t)?;
+                only_if.check(st, t)?;
                 if st.gates.get(&id).is_some_and(|g| g.staged(t)) {
                     return Err(hold_active("draft_present", id));
                 }
@@ -607,7 +626,7 @@ impl Core {
         let before = if reported { -1 } else { self.foreground(id).await };
         let look = self.lock().gates.get(&id).is_some_and(Gate::has_staged);
         let key = self
-            .type_in(id, Duration::ZERO, false, true, look, &mut Held::default(), |st, t| {
+            .type_in(id, Duration::ZERO, false, true, look, &SendIf::default(), &mut Held::default(), |st, t| {
                 let default = if reported { "esc" } else { "ctrl+c" };
                 let key = t.stop.clone().unwrap_or_else(|| default.into());
                 let screen = st.screens.get(&id).expect("live terminal has a screen");

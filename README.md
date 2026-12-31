@@ -295,6 +295,14 @@ presses nothing; an older core answers `needs_update` (exit 1). Without
 condition flags, `hc keys` behaves as before. `hc keys --help` names the
 refusal order and limits.
 
+`hc keys --if-input-revision <n> t3 enter`, with `input_revision` from
+`hc read --json t3`, presses only if no input reached the terminal since that
+read, so not after a person moved the cursor. For 3 seconds after an input,
+until the core received output after it queued that input (a focus report
+needs none), and while a synchronized redraw is open, a read gives
+`input_recent` and no `input_revision`: read again. That is no proof that the
+program handled the input: `hc keys --help` names the limits.
+
 An older core ignores the saved held-draft state across a planned restart,
 so it does not keep the hold across a downgrade. Do not rely on a held draft
 across a downgrade to an older core.

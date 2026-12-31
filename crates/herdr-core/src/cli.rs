@@ -89,6 +89,24 @@ is pressed. With any of them, a shell detected in front or an unreadable
 foreground refuses too (Unix). Unlike hc send, hc keys does not refuse a
 blocked program on its own.
 
+--if-input-revision takes input_revision of hc read --json and is checked
+together with them: a key, paste, click, scroll or focus report that reached
+the terminal after that read, from a person or an agent, refuses, at once
+and not only after the quiet pause. Output
+never changes the input revision, but it can change the status or records
+that the other conditions check. Answers to the program's own queries do not
+change it either, as long as the viewer marks its own as automatic. hc read
+leaves input_revision out and says input_recent for the quiet pause (3 s)
+after the last input, until the core received output after it queued that
+input (a focus report needs none), and while the program has a synchronized
+redraw open (DEC mode 2026). A key that changes nothing on the screen, or a
+restart of the core, can so leave it out until the next output. A revision
+does not prove that the program handled the input. Not noticed, when it does
+so later than the pause: output that was already on its way, an echo of the
+input, other output (a clock), and a partial redraw without that mark. Only
+the first key is checked, so give one key. Read with no --lines: a stitched
+read has no revision.
+
 Refusal order at press time: conditions (status_mismatch, exit 10), then an
 unknown key name (invalid_params, exit 6) or a batch containing Enter while
 a hc type draft is held (draft_held, exit 12). In every refusal, no key goes
@@ -508,16 +526,9 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             check_if_record(&p.if_record)?;
             p.caller = Some(caller());
             let params = to(&p);
-            let r = if crate::send_if::keys_guarded(&params) {
-                call_needing(
-                    &paths,
-                    crate::send_if::KEYS_FEATURE,
-                    "check these key conditions",
-                    "terminal.keys",
-                    params,
-                )?
-            } else {
-                call("terminal.keys", params)?
+            let r = match crate::send_if::keys_guarded(&params) {
+                Some(needed) => call_needing(&paths, needed, "check these key conditions", "terminal.keys", params)?,
+                None => call("terminal.keys", params)?,
             };
             Out { json: r, human: "keys sent".into() }
         }

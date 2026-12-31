@@ -1,5 +1,15 @@
 # herdr-core changelog
 
+## [0.1.25] - 2026-12-31
+
+### New
+- **`hc keys --if-input-revision <n>` presses a key only if no other input reached the terminal since you read it.** Take the number from `input_revision` of `hc read --json`. If a key, paste, click, scroll or focus report of a person or an agent reached the terminal after that read, hc presses nothing and exits 10. Only the first key is checked, so give one key.
+- `hc read --json` of a running terminal gives either `input_revision`, or `input_recent: true` while the screen may not show the last input yet: for 3 seconds after it, until hc received output after it (a focus report needs none), and while the program has a synchronized redraw open. Then read again. An `input_revision` does not prove that the program handled the last input. A stitched read gives neither.
+- If the hc on the terminal's machine is too old to check the number, `hc keys --if-input-revision` presses nothing and fails with `needs_update`.
+
+### Fixed
+- When a terminal is resized during a synchronized redraw, hc keeps the redraw open until the program closes it. When `hc read --lines` scrolls a full-screen program to collect its history, it first waits for the complete screen, by default up to 15 seconds. Before, the resize ended that wait.
+
 ## [0.1.24] - 2026-12-29
 
 This fork goes from 0.1.22 to 0.1.24, because upstream used 0.1.23 for a different build. That build does not have the changes below, and this one does not have the changes of upstream 0.1.23.

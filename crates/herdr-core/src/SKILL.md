@@ -224,6 +224,22 @@ gives `needs_update` (exit 1). Refusal order at press time: conditions
 against a held `hc type` draft (`draft_held`). Without flags, `hc keys`
 behaves as before.
 
+To answer a dialog that you read, only if nobody moved its cursor since: take
+`input_revision` from `hc read --json <t>`, then press with
+`hc keys --if-blocked <kind> --if-input-revision <n> <t> enter`. Any input after
+that read (key, paste, click, scroll or focus report, from a person or an agent)
+gives `status_mismatch`. Output never changes the input revision, but can change
+the status or records that other conditions check. A read has `input_recent` and
+no `input_revision` for 3 s after the last input, also your own, until the core
+got output after it queued that input (a focus report needs none), and while a
+synchronized redraw is open. Read again. A key that changes nothing on the
+screen, or a core restart, can leave it out until the next output. A revision
+does not prove that the program handled the input. Not noticed, when it does so
+after those 3 s: output that was already on its way, an echo of the input, other
+output (a clock), and a partial redraw not marked synchronized. So check that
+the screen shows what you expect. Give one key: only the first is checked. A
+stitched read, a finished terminal and an older core give no revision.
+
 The result of `hc send` has `held_ms`, the milliseconds from the moment the core
 took the send to the moment it began to type, and `hold_reason`, the wait that
 took the largest part: `settle` (a starting agent's screen was not still yet),

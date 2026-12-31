@@ -48,6 +48,7 @@ mod ffi {
     pub const OPT_SCROLLBACK_MAX_BYTES: i32 = 27;
     pub const OPT_CONTINUATION_MAX_BYTES: i32 = 31;
     pub const OPT_MODE_DEFAULT: i32 = 33;
+    pub const OPT_MODE: i32 = 34;
     pub const DATA_COLS: i32 = 1;
     pub const DATA_ROWS: i32 = 2;
     pub const DATA_ACTIVE_SCREEN: i32 = 6;
@@ -596,7 +597,12 @@ impl Terminal {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cw, ch) = self.hooks.cell;
-        unsafe { ffi::ghostty_terminal_resize(self.raw, cols.max(1), rows.max(1), cw, ch) };
+        // Ghostty ends synchronized output here, but the program is still in the middle of its redraw.
+        let sync = ffi::ModeConfig { mode: 2026, value: self.dec_mode(2026) };
+        unsafe {
+            ffi::ghostty_terminal_resize(self.raw, cols.max(1), rows.max(1), cw, ch);
+            ffi::ghostty_terminal_set(self.raw, ffi::OPT_MODE, (&raw const sync).cast());
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {

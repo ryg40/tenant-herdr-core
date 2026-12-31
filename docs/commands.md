@@ -72,7 +72,8 @@ typed. Limits: hc send --help.
 keys --if-blocked <kind>, --if-app <app> and --if-record <id>=<title> press
 only if the status (blocked with that kind), app and child records match as
 the first key goes out; a shell detected in front refuses too (Unix). Else
-exit 10, no key pressed. Limits: hc keys --help.
+exit 10, no key pressed. With --if-input-revision <n> (input_revision of hc
+read --json), also only if no input came since. Limits: hc keys --help.
 Settings: ~/.config/herdr-core/config.toml. notes = false: hc types nothing
 on its own (no notes to parent agents, no <hc> tags on messages).
 shell = ["nu"] overrides the shell for new terminals and keep recovery.
@@ -291,17 +292,36 @@ Arguments:
   <KEYS>...   Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...
 
 Options:
-      --if-blocked <KIND>     Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix)
-      --json                  JSON output even in a terminal
-      --if-app <APP>          Only press if the status names this app (OSC 7501 `app`)
-      --if-record <ID=TITLE>  Only press if each of these child records is there with exactly this title, id=title (repeatable)
-  -h, --help                  Print help
+      --if-blocked <KIND>             Only press if the status is blocked with this exact kind (OSC 7501 `kind`, for example `question`). With --if-blocked, --if-app or --if-record, a shell detected in front or an unreadable foreground refuses too (Unix)
+      --json                          JSON output even in a terminal
+      --if-app <APP>                  Only press if the status names this app (OSC 7501 `app`)
+      --if-record <ID=TITLE>          Only press if each of these child records is there with exactly this title, id=title (repeatable)
+      --if-input-revision <REVISION>  Only press if no input reached the terminal since the read that gave this `input_revision` (hc read --json). Covers the first key only: give one
+  -h, --help                          Print help
 
 --if-blocked, --if-app and --if-record are checked one time, under the lock
 as the first key goes out (after the quiet pause), else exit 10 and no key
 is pressed. With any of them, a shell detected in front or an unreadable
 foreground refuses too (Unix). Unlike hc send, hc keys does not refuse a
 blocked program on its own.
+
+--if-input-revision takes input_revision of hc read --json and is checked
+together with them: a key, paste, click, scroll or focus report that reached
+the terminal after that read, from a person or an agent, refuses, at once
+and not only after the quiet pause. Output
+never changes the input revision, but it can change the status or records
+that the other conditions check. Answers to the program's own queries do not
+change it either, as long as the viewer marks its own as automatic. hc read
+leaves input_revision out and says input_recent for the quiet pause (3 s)
+after the last input, until the core received output after it queued that
+input (a focus report needs none), and while the program has a synchronized
+redraw open (DEC mode 2026). A key that changes nothing on the screen, or a
+restart of the core, can so leave it out until the next output. A revision
+does not prove that the program handled the input. Not noticed, when it does
+so later than the pause: output that was already on its way, an echo of the
+input, other output (a clock), and a partial redraw without that mark. Only
+the first key is checked, so give one key. Read with no --lines: a stitched
+read has no revision.
 
 Refusal order at press time: conditions (status_mismatch, exit 10), then an
 unknown key name (invalid_params, exit 6) or a batch containing Enter while

@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 mod adoption;
 mod hold;
+mod revision;
 
 #[tokio::test(start_paused = true)]
 async fn expiring_an_ended_terminals_image_wait_does_not_recreate_its_gate() {

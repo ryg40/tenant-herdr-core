@@ -76,6 +76,7 @@ pub struct State {
     /// When each terminal last printed anything, and how many times.
     pub last_output: HashMap<u32, Instant>,
     pub output_seq: HashMap<u32, u64>,
+    pub inputs: crate::send_if::Inputs,
     /// Terminals a read is scrolling right now (viewers paused).
     pub stitching: HashSet<u32>,
     /// The last stitched read per terminal, good while it prints nothing:
@@ -511,6 +512,7 @@ impl Core {
                     link.input(id, &held);
                 }
             }
+            st.count_input(id, true); // the last core, or a lost link, can have written an input just before
             let tail = tails.remove(&id).unwrap_or_default();
             let saved = if handover {
                 self.take_saved_screen(id)
@@ -769,6 +771,7 @@ impl Core {
                 if let Some(gate) = st.gates.get_mut(&id) {
                     gate.clear_staged();
                 }
+                st.count_input(id, false); // no revision of an earlier program is one of this
                 let public = serde_json::to_value(crate::terminals::Public(created.clone())).unwrap_or_default();
                 self.emit(st, if restarted { "restarted" } else { "created" }, id, public);
                 self.save(st);
@@ -888,6 +891,7 @@ impl Core {
         // Gone before it is announced: a fresh snapshot for a subscriber that
         // fell behind must not bring it back.
         let Some(was) = st.reg.terminals.remove(&id) else { return };
+        st.inputs.forget(id);
         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
         let _ = std::fs::remove_file(self.snapshot_path(id));
         crate::api::forget_puts(st, |t| t.terminal == id);
